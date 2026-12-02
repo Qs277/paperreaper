@@ -22,6 +22,36 @@ const SCRIPT = pickScript(process.env.HANDWRITING_SCRIPT, 'auto_render.py');
 const AGENT_SCRIPT = pickScript(process.env.HANDWRITING_AGENT, 'agent_runtime.py');
 const RUNS_DIR = path.join(ROOT, '.agent_runs');
 
+// 查本机 Ollama 是否已装 glm-ocr（本地 OCR 引擎）
+function checkLocalOcr() {
+  return new Promise(resolve => {
+    const fail = { ok: true, ready: false, models: [] };
+    let done = false;
+    const finish = data => { if (!done) { done = true; resolve(data); } };
+    let req;
+    try {
+      req = http.get('http://127.0.0.1:11434/api/tags', { timeout: 1500 }, r => {
+        let body = '';
+        r.on('data', c => { body += c; });
+        r.on('end', () => {
+          try {
+            const models = (JSON.parse(body).models || []).map(m => String(m.name || ''));
+            const hit = models.some(n => n === 'glm-ocr' || n.startsWith('glm-ocr:') || n.includes('glm-ocr'));
+            finish({ ok: true, ready: hit, models });
+          } catch {
+            finish(fail);
+          }
+        });
+      });
+    } catch {
+      finish(fail);
+      return;
+    }
+    req.on('timeout', () => { req.destroy(); finish(fail); });
+    req.on('error', () => finish(fail));
+  });
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -33,6 +63,8 @@ const MIME = {
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
   '.txt': 'text/plain; charset=utf-8'
 };
 
@@ -230,6 +262,31 @@ async function handleAgent(req, res) {
     if (stage === 'render' && payload.plan) {
       fs.writeFileSync(path.join(runDir, 'plan.json'),
         JSON.stringify({ ...payload.plan, profile: payload.profile || null, trace }), 'utf8');
+      // 坐标是在上一轮扫描件上建立的，第二轮必须沿用同一张底图
+      let prevDir = '';
+      const prev = String(payload.dir || '');
+      if (prev) {
+        const cand = path.resolve(prev);
+        if (cand.startsWith(RUNS_DIR + path.sep)) prevDir = cand;
+      }
+      // 调用方没带目录时，按图片名找最近的扫描目录兜底（一键自动走的就是这条路）
+      if (!prevDir) {
+        try {
+          const img = path.basename(String(payload.plan.image || ''));
+          const dirs = fs.readdirSync(RUNS_DIR, { withFileTypes: true })
+            .filter(d => d.isDirectory())
+            .map(d => path.join(RUNS_DIR, d.name))
+            .filter(d => fs.existsSync(path.join(d, 'scan.png')))
+            .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+          prevDir = dirs.find(d => !img || fs.existsSync(path.join(d, img))) || dirs[0] || '';
+        } catch { prevDir = ''; }
+      }
+      if (prevDir && prevDir !== runDir) {
+        for (const f of ['scan.png', 'document.png']) {
+          const src = path.join(prevDir, f);
+          if (fs.existsSync(src)) fs.copyFileSync(src, path.join(runDir, f));
+        }
+      }
     }
     if (stage === 'compose') {
       if (!payload.layout) return sendJson(res, 400, { ok: false, error: '缺少确认后的布局' });
@@ -255,6 +312,17 @@ async function handleAgent(req, res) {
       if (prevScan && prevScan.startsWith(RUNS_DIR + path.sep)
           && fs.existsSync(prevScan)) {
         fs.copyFileSync(prevScan, path.join(runDir, 'scan.png'));
+      }
+      // 手写答案块在上一轮目录里，定稿要按原图贴回去，必须先搬过来
+      if (prevDir && prevDir.startsWith(RUNS_DIR + path.sep)
+          && prevDir !== runDir && fs.existsSync(prevDir)) {
+        try {
+          for (const f of fs.readdirSync(prevDir)) {
+            if (/^block_.*\.png$/i.test(f)) {
+              fs.copyFileSync(path.join(prevDir, f), path.join(runDir, f));
+            }
+          }
+        } catch { /* 拷贝失败时按缺少答案块报错，不静默出图 */ }
       }
     }
 
@@ -289,6 +357,12 @@ async function handleAgent(req, res) {
     const args = ['-u', AGENT_SCRIPT, '--image', imgPath, '--task', task, '--workspace', runDir];
     if (stage !== 'full') args.push('--stage', stage);
     args.push('--trace', trace);
+    const ocr = ['auto', 'local', 'remote'].includes(String(payload.ocr || ''))
+      ? String(payload.ocr) : 'auto';
+    args.push('--ocr', ocr);
+    if (payload.profile && typeof payload.profile === 'object') {
+      args.push('--profile', JSON.stringify(payload.profile));
+    }
     child = spawn(PY, args, { cwd: runDir, env, windowsHide: true });
 
     const tail = [];
@@ -337,6 +411,12 @@ async function handleAgent(req, res) {
       finished = true;
       if (res.writableEnded) return;
       if (buf.trim()) sseWrite(res, { type: 'log', text: buf.trim() });
+      if (code !== 0 || killed) {
+        sseWrite(res, { type: 'error', text: killed ? '任务已中止，未交付结果' :
+          '任务未通过（退出码 ' + code + '）：' + (errTail() || '请检查上方逐题日志') });
+        res.end();
+        return;
+      }
       try {
         const rel = f => '/.agent_runs/' + encodeURIComponent(id) + '/' + encodeURIComponent(f);
         if (stage === 'compose') {
@@ -396,11 +476,22 @@ async function handleAgent(req, res) {
               try { layout = JSON.parse(fs.readFileSync(layoutPath, 'utf8')); } catch { layout = null; }
             }
             if (!layout) layout = buildLayoutFromCommands(runDir);
+            let blocks = [];
+            try {
+              const bp = path.join(runDir, 'blocks.json');
+              if (fs.existsSync(bp)) {
+                blocks = JSON.parse(fs.readFileSync(bp, 'utf8')) || [];
+              }
+            } catch { blocks = []; }
+            blocks = (Array.isArray(blocks) ? blocks : [])
+              .filter(b => b && b.file)
+              .map(b => ({ ...b, url: rel(b.file) }));
             sseWrite(res, {
               type: 'done',
               result: rel(resultFile),
               calib: calibFile ? rel(calibFile) : '',
               layout,
+              blocks,
               dir: runDir,
               code
             });
@@ -426,10 +517,27 @@ async function handleTestKeys(req, res) {
   try {
     const raw = await readBody(req);
     const p = JSON.parse(raw.toString('utf8') || '{}');
-    const test = async cfg => {
-      const key = String(cfg?.key || '').trim();
-      if (!key) return { ok: false, error: '未填写 Key' };
-      let base = String(cfg?.base || '').trim().replace(/\/+$/, '');
+    // 界面没填 Key 时，用 engine/.env 里的同一套配置来测，避免显示“未填写 Key”但实际能跑
+    const envCfg = kind => {
+      try {
+        const txt = fs.readFileSync(path.join(ROOT, 'engine', '.env'), 'utf8');
+        const m = {};
+        for (const line of txt.split(/\r?\n/)) {
+          const s = line.trim();
+          if (!s || s.startsWith('#') || !s.includes('=')) continue;
+          const i = s.indexOf('=');
+          m[s.slice(0, i).trim()] = s.slice(i + 1).trim().replace(/^["']|["']$/g, '');
+        }
+        const pre = kind === 'vision' ? 'VISION_' : 'LLM_';
+        return { base: m[pre + 'BASE_URL'] || '', model: m[pre + 'MODEL'] || '', key: m[pre + 'API_KEY'] || '' };
+      } catch { return {}; }
+    };
+    const test = async (cfg, kind) => {
+      const env = envCfg(kind);
+      const key = String(cfg?.key || '').trim() || env.key;
+      if (!key) return { ok: false, error: '未填写 Key（engine/.env 也没有配置）' };
+      let base = String(cfg?.base || '').trim() || String(env.base || '');
+      base = base.replace(/\/+$/, '');
       if (!base) return { ok: false, error: '未填写 Base URL' };
       base = base.replace(/\/chat\/completions$/, '').replace(/\/+$/, '');
       if (!/\/v\d+(\.\d+)?$/.test(base)) base += '/v1';
@@ -448,7 +556,7 @@ async function handleTestKeys(req, res) {
           return { ok: false, error: msg };
         }
         const list = Array.isArray(data?.data) ? data.data : [];
-        const model = String(cfg?.model || '').trim();
+        const model = String(cfg?.model || '').trim() || env.model;
         const names = list.map(x => String(x.id || ''));
         return { ok: true, count: list.length, hasModel: model && names.length ? names.includes(model) : null };
       } catch (e) {
@@ -457,7 +565,7 @@ async function handleTestKeys(req, res) {
         clearTimeout(timer);
       }
     };
-    const [vision, llm] = await Promise.all([test(p.vision), test(p.llm)]);
+    const [vision, llm] = await Promise.all([test(p.vision, 'vision'), test(p.llm, 'llm')]);
     sendJson(res, 200, { ok: true, vision, llm });
   } catch (e) {
     sendJson(res, 500, { ok: false, error: e.message || '测试失败' });
@@ -471,6 +579,14 @@ function start(port, attempts = 0) {
       urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
     } catch {
       urlPath = '/';
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/ocr-status') {
+      checkLocalOcr().then(data => {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(data));
+      });
+      return;
     }
 
     if (req.method === 'POST' && urlPath === '/api/render') {

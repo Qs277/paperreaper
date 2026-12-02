@@ -45,6 +45,16 @@ FONT = api.FONT
 FALLBACK = api.FALLBACK
 SHIFTS = ((0, -3), (0, 3), (-3, 0), (3, 0), (-6, 0), (6, 0), (0, -6), (0, 6))
 
+_SUP_CHARS = '⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱˣʸᵃᵇᶜᵈᵉᶠᵍʰʲᵏˡᵐᵒᵖʳˢᵗᵘᵛʷᶻ'
+_SUP_FONT = str(BASE / 'fonts' / 'qishan.ttf')
+
+
+def _pick_font(ln):
+    """带上标的行用 qishan（只有它画得出 ²）；其余沿用原字体规则。"""
+    if any(ch in ln for ch in _SUP_CHARS):
+        return _SUP_FONT
+    return FALLBACK if any(ch in ln for ch in 'αβγθλμπσφω≥≤≠≈∫∑√∞→±×÷') else FONT
+
 
 def _decoy_choice(ans, rng):
     ans = (ans or '').strip().upper()[:1]
@@ -72,20 +82,28 @@ def _fix_eligible(it):
     return False
 
 
-STYLES = ('double', 'cross', 'single', 'horizontal', 'zigzag', 'circle')
+STYLES = ('single', 'double', 'hline', 'horizontal')
 
 # 做题痕迹：圈画 / 波浪下划线 / 双下划线 / 对勾 / 涂改
 TRACE_KINDS = ('circle', 'wave', 'double', 'tick', 'scribble')
 
 
 def _pick_style(fix_style, rng):
+    if isinstance(fix_style, (list, tuple)):
+        # 前端勾选了几种涂改方式，就只在勾选的范围里轮换
+        opts = [s for s in fix_style if s in STYLES]
+        if not opts:
+            return None
+        return opts[int(rng.integers(0, len(opts)))]
     if fix_style in ('mix', None, ''):
         return STYLES[int(rng.integers(0, len(STYLES)))]
-    return 'zigzag' if fix_style == 'scribble' else fix_style
+    if fix_style == 'scribble':
+        return 'horizontal'
+    return fix_style
 
 
 def _strike(img, box, ink, rng, style='double'):
-    """六种手写涂改：双斜杠 / 交叉 / 单斜杠 / 横线 / 锯齿 / 圈划。"""
+    """四种手写涂改：单斜杠 / 双斜杠 / 单横线 / 双横线。"""
     d = ImageDraw.Draw(img)
     x0, y0, x1, y1 = box
     h, span = max(1, y1 - y0), max(1, x1 - x0)
@@ -96,7 +114,15 @@ def _strike(img, box, ink, rng, style='double'):
     elif style == 'cross':
         d.line([(x0 + 1, y1 + 1), (x1 - 1, y0 - 1)], fill=ink + (255,), width=w)
         d.line([(x0 + 1, y0 - 1), (x1 - 1, y1 + 1)], fill=ink + (255,), width=w)
+    elif style == 'hline':
+        # 单横线：一笔横向划掉
+        yy = y0 + h * float(rng.uniform(0.42, 0.58))
+        pts = [(x0 - 2, yy + float(rng.uniform(-2, 2))),
+               ((x0 + x1) / 2, yy + float(rng.uniform(-2, 2))),
+               (x1 + 2, yy + float(rng.uniform(-2, 2)))]
+        d.line(pts, fill=ink + (255,), width=w, joint='curve')
     elif style == 'horizontal':
+        # 双横线：两道横向划掉
         for k in (0, 1):
             yy = y0 + h * (0.30 + 0.40 * k)
             pts = [(x0 - 2, yy + float(rng.uniform(-2, 2))),
@@ -151,10 +177,19 @@ def _trace_points(kind, w, h, rng):
     elif kind == 'tick':
         lines.append([(w * 0.10, h * 0.54), (w * 0.33, h * 0.88), (w * 0.95, h * 0.10)])
     elif kind == 'scribble':
-        n = max(12, int(w / 14))
-        lines.append([(w * i / (n - 1), h * (0.16 if i % 2 == 0 else 0.84)) for i in range(n)])
-        lines.append([(w * 0.04, h * 0.58), (w * 0.34, h * 0.32),
-                      (w * 0.66, h * 0.72), (w * 0.96, h * 0.42)])
+        # 手写涂改：只来回划一条折线；折宽、折高都随机，里面不再夹实线
+        x = -float(rng.uniform(1.0, 4.0))
+        up = rng.random() < 0.5
+        pts = [(x, h * (0.34 if up else 0.68))]
+        lo = max(6.0, min(0.12 * w, 11.0))
+        hi = max(lo + 4.0, min(0.22 * w, 20.0))
+        while x < w + 2:
+            x += float(rng.uniform(lo, hi))
+            up = not up
+            yy = h * (float(rng.uniform(0.26, 0.42)) if up
+                      else float(rng.uniform(0.58, 0.74)))
+            pts.append((x, yy))
+        lines.append(pts)
     return lines
 
 
@@ -325,6 +360,94 @@ def _wrap_math_line(line, size, fp, max_w, profile=None):
     return out or [line]
 
 
+def _safe_origin(layer, gray, box, center_y):
+    """在锁框内用完整 alpha 掩膜找不覆盖印刷墨迹的位置。"""
+    x, y, r, b = box
+    w, h = layer.size
+    if w > r - x or h > b - y or not layer.getbbox():
+        return None
+    printed = (gray[y:b, x:r] < 150).astype(np.uint8)
+    mask = (np.asarray(layer.getchannel('A')) > 0).astype(np.uint8)
+    hits = cv2.matchTemplate(printed, mask, cv2.TM_CCORR)
+    yy, xx = np.where(hits < 0.5)
+    if not len(xx):
+        return None
+    tx = (r - x - w) / 2
+    ty = (b - y - h) / 2 if center_y else max(0, b - y - h - 2)
+    i = np.argmin((xx - tx) ** 2 + (yy - ty) ** 2)
+    return x + int(xx[i]), y + int(yy[i])
+
+
+def _locked_answer(img, gray, it, ink, pencil, seed, prof, fix_rng, fix_style):
+    typ = it.get('type', 'fill')
+    choice = typ == 'choice'
+    size = float(it.get('size', 78 if choice else 50))
+    w, h = img.size
+    lx, ly, rx, ry = it['lock']
+    box = (max(0, math.ceil(lx*w)), max(0, math.ceil(ly*h)),
+           min(w, math.floor(rx*w)), min(h, math.floor(ry*h)))
+    text = it['num'] + '/' + it['den'] if typ == 'fraction' else it['text']
+    fp = FALLBACK if any(ch in text for ch in 'αβγθλμπσφω≥≤≠≈') else FONT
+
+    def letters(s, variant):
+        # 所有题型同一笔重：不再让选择题偏细、填空题偏粗
+        layer = api.text_layer(s, size, fp, 0, ink,
+                               grain=pencil, thicken=0,
+                               jitter=True, seed=variant, profile=prof)
+        return layer.crop(layer.getbbox()) if layer.getbbox() else layer
+
+    def candidates():
+        if typ == 'fraction':
+            # 首选上下式；两字的真实高度加分数线无法容纳时，用同字号斜分式。
+            parts = [api.text_layer(it[k], size, FONT, 0, ink, grain=pencil, profile=prof)
+                     for k in ('num', 'den')]
+            bar = max(p.width for p in parts) + 4
+            stack = Image.new('RGBA', (bar, sum(p.height for p in parts) + 4))
+            stack.alpha_composite(parts[0], ((bar-parts[0].width)//2, 0))
+            yy = parts[0].height + 1
+            ImageDraw.Draw(stack).line((0, yy, bar-1, yy), fill=ink+(255,), width=2)
+            stack.alpha_composite(parts[1], ((bar-parts[1].width)//2, yy+3))
+            yield stack, 'stacked'
+        # 在不改字号下尝试少量自然字形，适应紧凑框的基线起伏。
+        for i in range(6):
+            layer = letters(text, seed+i)
+            yield layer, 'inline' if typ == 'fraction' else 'text'
+            if layer.width > (box[2]-box[0])*1.3:
+                break
+
+    fix = {'applied': False}
+    decoy = None
+    if it.get('_fix') and typ != 'fraction':
+        decoy = _decoy_choice(text, fix_rng) if choice else _decoy_fill(text, fix_rng)
+    if decoy:
+        wrong = letters(decoy, seed+31)
+        pad = max(8, wrong.height//8)
+        crossed = Image.new('RGBA', (wrong.width+2*pad, wrong.height+2*pad))
+        crossed.alpha_composite(wrong, (pad, pad))
+        st = it.get('_style') or _pick_style(fix_style, fix_rng)
+        _strike(crossed, (pad, pad, pad+wrong.width, pad+wrong.height), ink, fix_rng, st)
+        crossed = crossed.crop(crossed.getbbox())
+    layout = None
+    for final, kind in candidates():
+        if decoy:
+            gap = max(3, round(size*.10))
+            pair = Image.new('RGBA', (crossed.width+gap+final.width, max(crossed.height, final.height)))
+            pair.alpha_composite(crossed, (0, (pair.height-crossed.height)//2))
+            pair.alpha_composite(final, (crossed.width+gap, (pair.height-final.height)//2))
+            origin = _safe_origin(pair, gray, box, choice)
+            if origin is not None:
+                img.alpha_composite(pair, origin)
+                fix = {'applied': True, 'from': decoy, 'to': text, 'style': st}
+                layout = kind
+                break
+        origin = _safe_origin(final, gray, box, choice)
+        if origin is not None:
+            img.alpha_composite(final, origin)
+            layout = kind
+            break
+    return size, box, fix, layout
+
+
 def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', profile=None):
     """检测 + 落笔到透明层。返回 (透明层, 报告)。"""
     W, H = canvas_size
@@ -354,6 +477,7 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
     drift = [0.0, 0.0]
     fix_rng = np.random.default_rng(seed + 777)
     fix_info = None
+    ans_box = None          # 主答案的实际落点，验收时确认没有离开槽位
 
     if typ == 'choice':
         lock = it.get('lock')
@@ -379,11 +503,47 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
         # 只受横向限制：字号回到 78，纵向允许超出括号
         err, thk = (0, 0) if pencil else (1, 0)
         size = float(it.get('size', 78))
+        if size < 14:
+            err = 0      # 小字号再腐蚀 1px 会把笔画整根吃掉，画出来是空白
+        locked = bool(it.get('size_locked'))
         avail = (x1 - x0) * 0.98
         decoy = None
         if it.get('_fix') and (x1 - x0) >= 62:
             decoy = _decoy_choice(it['text'], fix_rng)
-        if decoy:
+        if decoy and locked:
+            # 先找一处不压印刷字的落点，再决定是否真的要涂改
+            lw = api.text_layer(decoy, size * 0.92, FONT, err, ink, grain=pencil,
+                                thicken=thk, jitter=True, seed=seed + 31, profile=prof)
+            rw = api.text_layer(it['text'], size, FONT, err, ink, grain=pencil,
+                                thicken=thk, jitter=True, seed=seed, profile=prof)
+            cx0 = (x0 + x1) / 2
+            gap = max(4.0, size * 0.18)
+            cands = [(x1 + gap + rw.width / 2, cy),
+                     (cx0, cy - max(ph * 0.75, size * 1.05))]
+            pick = None
+            for ax_, ay_ in cands:
+                ax_ = min(max(2 + rw.width / 2, ax_), W - 2 - rw.width / 2)
+                ay_ = min(max(2 + rw.height / 2, ay_), H - 2 - rw.height / 2)
+                zone = (ay_ - rw.height / 2, ay_ + rw.height / 2,
+                        ax_ - rw.width / 2, ax_ + rw.width / 2)
+                if _ink_frac(gray, zone) < 0.020:
+                    pick = (ax_, ay_)
+                    break
+            if pick:
+                st = it.get('_style') or _pick_style(fix_style, fix_rng)
+                api.paste_center(img, lw, cx0, cy)
+                _strike(img, (cx0 - lw.width / 2, cy - lw.height / 2,
+                              cx0 + lw.width / 2, cy + lw.height / 2), ink, fix_rng, st)
+                api.paste_center(img, rw, pick[0], pick[1])
+                ans_box = (pick[0] - rw.width / 2, pick[1] - rw.height / 2,
+                           pick[0] + rw.width / 2, pick[1] + rw.height / 2)
+                fix_info = {'applied': True, 'from': decoy, 'to': it['text'], 'style': st}
+            else:
+                # 周围没有可落笔的空白：不制造涂改，只写正确答案
+                api.paste_center(img, rw, cx0, cy)
+                ans_box = (cx0 - rw.width / 2, cy - rw.height / 2,
+                           cx0 + rw.width / 2, cy + rw.height / 2)
+        elif decoy:
             size = min(size, avail / 1.45)
             lw = api.text_layer(decoy, size * 0.92, FONT, err, ink, grain=pencil,
                                 thicken=thk, jitter=True, seed=seed + 31, profile=prof)
@@ -406,15 +566,19 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
             _strike(img, (left, cy - lw.height / 2, left + lw.width, cy + lw.height / 2),
                     ink, fix_rng, st)
             api.paste_center(img, rw, left + lw.width + gap + rw.width / 2, cy)
+            ans_box = (left + lw.width + gap, cy - rw.height / 2,
+                       left + lw.width + gap + rw.width, cy + rw.height / 2)
             fix_info = {'applied': True, 'from': decoy, 'to': it['text'], 'style': st}
         else:
             layer = api.text_layer(it['text'], size, FONT, err, ink, grain=pencil,
                                    thicken=thk, jitter=True, seed=seed, profile=prof)
-            if layer.width > avail:
+            if layer.width > avail and not locked:
                 size *= avail / layer.width
                 layer = api.text_layer(it['text'], size, FONT, err, ink, grain=pencil,
                                        thicken=thk, jitter=True, seed=seed, profile=prof)
             api.paste_center(img, layer, (x0 + x1) / 2, cy)
+            ans_box = ((x0 + x1) / 2 - layer.width / 2, cy - layer.height / 2,
+                       (x0 + x1) / 2 + layer.width / 2, cy + layer.height / 2)
         used_size = size
         blank = (x0, cy - ph / 2, x1, cy + ph / 2)
 
@@ -447,6 +611,7 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
         r = ((x0 + x1) / 2 - avail_w / 2, cy - th / 2, avail_w, th)
         api.draw_fraction(img, it['num'], it['den'], r, size, style, fit=False, thicken=0,
                           profile=prof)
+        ans_box = (r[0], r[1], r[0] + r[2], r[1] + r[3])
         used_size = size
         blank = (x0, line_y - th - 4, x1, line_y + 2)
 
@@ -461,28 +626,51 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
         # 超宽的行优先在 = + - × , 处折行（inko 的做法），避免整段被压到很小
         wrapped = []
         for ln in lines:
-            fp = FALLBACK if any(ch in ln for ch in 'αβγθλμπσφω≥≤≠≈∫∑√∞→±×÷') else FONT
+            fp = _pick_font(ln)
             parts = _wrap_math_line(ln, size, fp, width * 0.94, prof)
             for j, part in enumerate(parts):
-                pfp = FALLBACK if any(ch in part for ch in 'αβγθλμπσφω≥≤≠≈∫∑√∞→±×÷') else FONT
-                wrapped.append((part, pfp, j > 0))
+                wrapped.append((part, _pick_font(part), j > 0))
         widths = [api.text_layer(ln, size, fp, 0, profile=prof).width
                   for ln, fp, _ in wrapped]
         k = min(1.0, (width * 0.98) / max(max(widths), 1))
         size *= k
         lh = size * 1.85
-        cur = y0
+        rot = float(it.get('rot') or 0)
         edge_rng = np.random.default_rng(seed + 991)
-        for i, (ln, fp, cont) in enumerate(wrapped):
-            layer = api.text_layer(ln, size, fp, 0, ink, grain=pencil, thicken=0,
-                                   jitter=True, seed=seed + i, profile=prof)
-            # 行首留一点自然漂移，避免左边一条死直线；续行缩进，保持公式从属关系
-            lx = x0 + (size * 1.35 if cont else 0) + float(edge_rng.uniform(-1.5, 1.5))
-            lx = min(max(x0, lx), max(x0, x0 + width - layer.width))
-            img.paste(layer, (int(lx), int(cur)), layer)
-            cur += lh
+        if rot:
+            # 先画到透明画布，再整体旋转，保证块内文字一起倾斜
+            pad = int(size * 1.8)
+            tmp = Image.new('RGBA',
+                            (max(1, int(width) + pad * 2),
+                             max(1, int(lh * len(wrapped)) + pad * 2)),
+                            (0, 0, 0, 0))
+            ty = pad
+            for i, (ln, fp, cont) in enumerate(wrapped):
+                layer = api.text_layer(ln, size, fp, 0, ink, grain=pencil, thicken=0,
+                                       jitter=True, seed=seed + i, profile=prof)
+                lx = pad + (size * 1.35 if cont else 0) + float(edge_rng.uniform(-1.5, 1.5))
+                lx = min(max(pad, lx), max(pad, pad + width - layer.width))
+                tmp.paste(layer, (int(lx), int(ty)), layer)
+                ty += lh
+            rot_img = tmp.rotate(-rot, expand=True, resample=Image.BICUBIC)
+            cx, cy = x0 + width / 2, y0 + (ty - pad) / 2
+            px, py = int(cx - rot_img.width / 2), int(cy - rot_img.height / 2)
+            img.paste(rot_img, (px, py), rot_img)
+            ans_box = (px, py, px + rot_img.width, py + rot_img.height)
+            blank = ans_box
+        else:
+            cur = y0
+            for i, (ln, fp, cont) in enumerate(wrapped):
+                layer = api.text_layer(ln, size, fp, 0, ink, grain=pencil, thicken=0,
+                                       jitter=True, seed=seed + i, profile=prof)
+                # 行首留一点自然漂移，避免左边一条死直线；续行缩进，保持公式从属关系
+                lx = x0 + (size * 1.35 if cont else 0) + float(edge_rng.uniform(-1.5, 1.5))
+                lx = min(max(x0, lx), max(x0, x0 + width - layer.width))
+                img.paste(layer, (int(lx), int(cur)), layer)
+                cur += lh
+            ans_box = (x0, y0, x0 + width, cur)
+            blank = (x0, y0 - size, x0 + width, cur)
         used_size = size
-        blank = (x0, y0 - size, x0 + width, cur)
 
     else:  # fill
         lock = it.get('lock')
@@ -506,15 +694,16 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
                 x0, x1, line_y = cx - 60, cx + 60, y * H
         avail_w = max(20, x1 - x0)
         text = it['text']
-        fp = FALLBACK if any(ch in text for ch in 'αβγθλμπσφω≥≤≠≈') else FONT
+        # 主字体没有 √ × ÷ 这类批改符号，必须按行切换到符号字体，否则画出来是空白
+        fp = _pick_font(text)
         size = float(it.get('size', 50))
-        err, thk = (0, 0) if pencil else (0, 1)
+        err, thk = 0, 0
         layer = api.text_layer(text, size, fp, err, ink, grain=pencil,
                                thicken=thk, jitter=True, seed=seed, profile=prof)
         long_text = layer.width > avail_w * 1.05
-        if long_text and not lock:
-            allow = min(W * 0.55, max(avail_w * 4.2, W * 0.50))
-            # 允许沿同一基线向右延伸，但不越过纸张右边界
+        if long_text:
+            # 长答案：从横线左端沿基线向右写，最多写到页边，必要时才轻微收缩
+            allow = W * 0.96 - x0 - 2 if lock else min(W * 0.55, max(avail_w * 4.2, W * 0.50))
             allow = max(20.0, min(allow, W * 0.96 - x0 - 2))
             if layer.width > allow * 0.97:
                 size *= (allow * 0.97) / layer.width
@@ -522,7 +711,7 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
                                        thicken=thk, jitter=True, seed=seed, profile=prof)
             # 先看右侧延伸区是否压到题干；压到就改到同题右侧空白
             zone = (line_y - layer.height - 2, line_y - 3, x0 + 1, x0 + 1 + layer.width)
-            if _ink_frac(gray, zone) > 0.030 and x0 < W * 0.62:
+            if _ink_frac(gray, zone) > 0.030 and not lock and x0 < W * 0.62:
                 msize = min(size, 26.0)
                 mlayer = api.text_layer(text, msize, fp, err, ink, grain=pencil,
                                         thicken=thk, jitter=True, seed=seed, profile=prof)
@@ -531,6 +720,7 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
                 if mx + mlayer.width <= W * 0.965 and _ink_frac(gray, mzone) < 0.020:
                     img.paste(mlayer, (int(mx), int(line_y - 2 - mlayer.height)), mlayer)
                     blank = (mx, line_y - mlayer.height - 4, mx + mlayer.width, line_y + 2)
+                    ans_box = (mx, line_y - 2 - mlayer.height, mx + mlayer.width, line_y - 2)
                     size = msize
                 else:
                     # 右侧也占用了：缩进空档，绝不压字
@@ -539,11 +729,13 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
                                            thicken=thk, jitter=True, seed=seed, profile=prof)
                     api.paste_center(img, layer, (x0 + x1) / 2, line_y - 2 - layer.height / 2)
                     blank = (x0, line_y - layer.height - 4, x1, line_y + 2)
-                    used_size = size
+                    ans_box = (x0, line_y - 2 - layer.height, x1, line_y - 2)
             else:
                 left = x0 + 1
                 img.paste(layer, (int(left), int(line_y - 2 - layer.height)), layer)
                 blank = (x0, line_y - layer.height - 4, min(W * 0.96, x0 + allow), line_y + 2)
+                ans_box = (left, line_y - 2 - layer.height, left + layer.width, line_y - 2)
+            used_size = size
         else:
             if layer.width > avail_w * 0.96:
                 size *= (avail_w * 0.96) / layer.width
@@ -561,8 +753,8 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
                 limit = avail_w * 0.80
                 if total > limit:
                     k = limit / total
-                    if size * k < 26:
-                        decoy = None
+                    if size * k < 34:
+                        decoy = None       # 涂改会把答案压到看不清，就只写正确答案
                     else:
                         size *= k
                         lw = api.text_layer(decoy, size, fp, err, ink, grain=pencil,
@@ -581,15 +773,32 @@ def place(canvas_size, gray, it, style, shift=(0, 0), fix_style='scribble', prof
                     _strike(img, (left, bottom - lw.height, left + lw.width, bottom),
                             ink, fix_rng, st)
                     img.paste(rw, (int(left + lw.width + gap), int(bottom - rw.height)), rw)
+                    ans_box = (left + lw.width + gap, bottom - rw.height,
+                               left + lw.width + gap + rw.width, bottom)
                     fix_info = {'applied': True, 'from': decoy, 'to': text, 'style': st}
+            blank = (x0, line_y - layer.height - 4, x1, line_y + 2)
             if not fix_info:
                 api.paste_center(img, layer, (x0 + x1) / 2, line_y - 2 - layer.height / 2)
-            blank = (x0, line_y - layer.height - 4, x1, line_y + 2)
+                ans_box = ((x0 + x1) / 2 - layer.width / 2, line_y - 2 - layer.height,
+                           (x0 + x1) / 2 + layer.width / 2, line_y - 2)
         used_size = size
 
     bb = img.getbbox()
     ink_box = bb if bb else (0, 0, 0, 0)
-    ok = bool(bb) and ink_box[0] >= blank[0] - 2 and ink_box[2] <= blank[2] + 2
+    # 验收：字迹存在、整题墨迹都在纸内、主答案没有离开本槽位超过一行
+    ok = bool(bb) and ink_box[0] >= 0 and ink_box[1] >= 0 \
+        and ink_box[2] <= W and ink_box[3] <= H
+    slot = it.get('lock')
+    if slot:
+        sx0, sy0, sx1, sy1 = (float(slot[0]) * W, float(slot[1]) * H,
+                              float(slot[2]) * W, float(slot[3]) * H)
+    else:
+        sx0, sy0, sx1, sy1 = blank
+    if ans_box is not None:
+        aw, ah = ans_box[2] - ans_box[0], ans_box[3] - ans_box[1]
+        tx, ty = max(12.0, aw * 0.25), max(12.0, ah * 1.1)
+        ok = ok and ans_box[0] <= sx1 + tx and ans_box[2] >= sx0 - tx
+        ok = ok and ans_box[1] <= sy1 + ty and ans_box[3] >= sy0 - ty
     if typ == 'fill' and line_y is not None:
         ok = ok and abs(ink_box[3] - (line_y - 2)) <= 4
     return img, {
@@ -683,17 +892,28 @@ def main():
     profile = dict(cmd.get('profile') or {})
     fix_rate = float(cmd.get('fix_rate', 0))
     fix_style = cmd.get('fix_style', 'scribble')
-    # 按比例精确抽题：25% 就是 11 题里固定 3 题，避免随机成 1 题看不出效果
-    k = int(round(fix_rate * len(items)))
+    fix_count = cmd.get('fix_count')
+    # 前端直接给了“涂改几处”就照这个数；否则按比例（四舍五入）
+    k = int(fix_count) if fix_count is not None else int(fix_rate * len(items) + 0.5)
     elig = [i for i, it in enumerate(items) if _fix_eligible(it)]
     pick = set()
-    if fix_rate > 0 and elig:
+    if (fix_rate > 0 or k > 0) and elig:
         order = np.random.default_rng(20240601).permutation(len(elig))
         pick = {elig[j] for j in order[:min(k, len(elig))]}
+    # 只在前端勾选的涂改方式里轮换；一个都没勾就不涂改
+    pool = STYLES
+    if isinstance(fix_style, (list, tuple)):
+        pool = tuple(s for s in fix_style if s in STYLES)
+        if not pool:
+            pick = set()
+    elif fix_style in STYLES:
+        pool = (fix_style,)
+    elif fix_style == 'scribble':
+        pool = ('horizontal',)
     style_map = {}
-    if pick:
-        sp = np.random.default_rng(20240602).permutation(len(STYLES))
-        style_map = {idx: STYLES[int(sp[j % len(STYLES)])] for j, idx in enumerate(sorted(pick))}
+    if pick and pool:
+        sp = np.random.default_rng(20240602).permutation(len(pool))
+        style_map = {idx: pool[int(sp[j % len(pool)])] for j, idx in enumerate(sorted(pick))}
     # 命令里写了 "fix": true 的题强制涂改（给示例/人工指定用）
     for i, it in enumerate(items):
         if it.get('fix') and _fix_eligible(it):
@@ -748,7 +968,7 @@ def main():
         rep['off_y'] = round(off_y, 4)
         if not verified:
             rep['review'] = True
-        if not rep['ok']:
+        if not rep['ok'] and not it2.get('size_locked'):
             for sdx, sdy in SHIFTS:
                 l2, r2 = place(canvas_size, gray, it2, style, (sdx, sdy),
                                fix_style=fix_style, profile=profile)

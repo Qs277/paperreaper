@@ -107,7 +107,8 @@ def _morph_underlines(gray, y_norm, half, max_w=0.24, kern=25):
         x, y, ww, hh, _ = st[i]
         if hh > 8 or not (w * 0.035 <= ww <= w * max_w):
             continue
-        if x < 0.14 * w or x + ww > 0.93 * w:
+        # 填空折到下一行时，横线常从左边距（约 0.11）开始，不能按 0.14 裁掉
+        if x < 0.10 * w or x + ww > 0.93 * w:
             continue
         out.append({'x0': x / w, 'x1': (x + ww) / w,
                     'cx': (x + ww / 2) / w, 'cy': (y + y0 + hh / 2) / h})

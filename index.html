@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>PaperReaper · 作业终结者</title>
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="app.css?v=20261203d">
 </head>
 <body>
 
@@ -34,21 +34,6 @@
 
     <!-- 顶部控制条 -->
     <div class="controlbar">
-      <div class="ctl">
-        <span class="ctl-name">字号</span>
-        <input type="range" id="sizeRange" min="80" max="150" step="5" value="120">
-        <span class="slider-num" id="sizeNum">120%</span>
-      </div>
-      <div class="ctl">
-        <span class="ctl-name">涂改</span>
-        <input type="range" id="corRange" min="0" max="80" step="5" value="35">
-        <span class="slider-num" id="corNum">35%</span>
-      </div>
-      <div class="ctl">
-        <span class="ctl-name">正确率</span>
-        <input type="range" id="accRange" min="60" max="100" step="1" value="95">
-        <span class="slider-num" id="accNum">95%</span>
-      </div>
       <div class="ctl ink-ctl">
         <span class="ctl-name">墨色</span>
         <div class="ink-swatches" id="inkSwatches">
@@ -71,6 +56,71 @@
           <button class="btn tiny ghost" id="btnClearReq">清空</button>
         </div>
         <p class="req-preview" id="reqPreview">还没有作答要求</p>
+
+        <div class="rail-block">
+          <div class="rail-head">字迹调节</div>
+          <div class="slider-row">
+            <span class="slider-name">粗细</span>
+            <input type="range" id="weightRange" min="0" max="100" step="5" value="50">
+            <span class="slider-num" id="weightNum">50%</span>
+          </div>
+          <div class="slider-row">
+            <span class="slider-name">字号</span>
+            <input type="range" id="sizeRange" min="80" max="150" step="5" value="120">
+            <span class="slider-num" id="sizeNum">120%</span>
+          </div>
+          <div class="slider-row">
+            <span class="slider-name">正确率</span>
+            <input type="range" id="accRange" min="60" max="100" step="1" value="95">
+            <span class="slider-num" id="accNum">95%</span>
+          </div>
+          <div class="ink-preview">
+            <span class="ink-sample" id="inkSample">永A1中x8</span>
+            <span class="ink-preview-note" id="inkNote">粗细 / 字号实时样例</span>
+          </div>
+          <p class="preview-line" id="accPreview">6 道选择题：写对 6 道 / 写错 0 道</p>
+        </div>
+
+        <div class="rail-block">
+          <div class="rail-head">涂改</div>
+          <div class="fix-grid" id="fixGrid">
+            <label class="fix-item">
+              <input type="checkbox" value="single" checked>
+              <span class="fix-swatch"><svg viewBox="0 0 48 22"><path d="M7 17L41 5"/></svg></span>
+              <em>单斜杠</em>
+            </label>
+            <label class="fix-item">
+              <input type="checkbox" value="double" checked>
+              <span class="fix-swatch"><svg viewBox="0 0 48 22"><path d="M7 18L39 7"/><path d="M11 14L43 3"/></svg></span>
+              <em>双斜杠</em>
+            </label>
+            <label class="fix-item">
+              <input type="checkbox" value="hline" checked>
+              <span class="fix-swatch"><svg viewBox="0 0 48 22"><path d="M6 11H42"/></svg></span>
+              <em>单横线</em>
+            </label>
+            <label class="fix-item">
+              <input type="checkbox" value="horizontal" checked>
+              <span class="fix-swatch"><svg viewBox="0 0 48 22"><path d="M6 9H42"/><path d="M6 14H42"/></svg></span>
+              <em>双横线</em>
+            </label>
+          </div>
+          <div class="slider-row">
+            <span class="slider-name">涂改率</span>
+            <input type="range" id="corRange" min="0" max="100" step="5" value="35">
+            <span class="slider-num" id="corNum">2 处</span>
+          </div>
+        </div>
+
+        <div class="rail-block">
+          <div class="rail-head">做题痕迹</div>
+          <div class="slider-row">
+            <span class="slider-name">数量</span>
+            <input type="range" id="traceRange" min="0" max="100" step="5" value="60">
+            <span class="slider-num" id="traceNum">6 处</span>
+          </div>
+          <p class="hint">圈关键词、题号打勾、划掉错项；0 处就是完全不留痕迹。</p>
+        </div>
       </aside>
 
       <!-- 中栏：成果 -->
@@ -149,16 +199,6 @@
           <input type="file" id="fontFileInput" accept="image/*" multiple hidden>
         </div>
 
-        <div class="rail-block" id="traceBlock">
-          <div class="rail-head">做题痕迹</div>
-          <div class="seg" id="traceSeg">
-            <button data-trace="none">无</button>
-            <button data-trace="less">少</button>
-            <button class="active" data-trace="more">多</button>
-          </div>
-          <p class="hint" id="traceHint">每题都圈画关键词、题号打勾、划掉错误选项。</p>
-        </div>
-
         <div class="rail-block" id="neatBlock" hidden>
           <div class="rail-head">笔迹细节</div>
           <div class="slider-row">
@@ -176,7 +216,7 @@
     <div class="uploadbar">
       <button class="btn primary" id="btnUploadBottom">选择图片</button>
       <div class="page-strip" id="pageStrip"></div>
-      <button class="btn" id="btnAnsEdit" title="打开作答结果编辑窗，拖动答案位置" disabled>调整答案</button>
+      <button class="btn" id="btnAnsEdit" title="打开作答结果编辑窗，拖动答案位置；定稿后也可再调" disabled>调整 / 二次调节</button>
       <button class="btn" id="btnExportImage" title="同时导出结果图和校准图" disabled>导出图片</button>
       <button class="btn tiny danger" id="btnClear" disabled>清空</button>
     </div>
@@ -195,16 +235,23 @@
             <b>识图模型 · Vision</b>
             <span class="key-state" id="visionState">未配置</span>
           </div>
-          <p class="hint">把试卷照片转成题目、答案行位置、括号与横线信息。推荐阿里云百炼 <code>qwen3-vl-plus</code>。</p>
+          <p class="hint">把试卷照片转成题目、答案行位置、括号与横线信息。推荐千问 <code>qwen-vl-max</code>（DashScope 兼容模式）。</p>
           <label class="field-label" for="visionBase">Base URL</label>
           <input type="text" id="visionBase" class="input" spellcheck="false" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1">
           <label class="field-label" for="visionModel">模型名</label>
-          <input type="text" id="visionModel" class="input" spellcheck="false" placeholder="qwen3-vl-plus">
+          <input type="text" id="visionModel" class="input" spellcheck="false" placeholder="qwen-vl-max">
           <label class="field-label" for="visionKey">API Key</label>
           <div class="key-row">
             <input type="password" id="visionKey" class="input" placeholder="sk-..." autocomplete="off" spellcheck="false">
             <button class="btn tiny" data-toggle-key="visionKey">显示</button>
           </div>
+          <label class="field-label">识图引擎</label>
+          <div class="seg mini" id="ocrSeg">
+            <button type="button" data-ocr="auto" class="active">自动</button>
+            <button type="button" data-ocr="local">本地 OCR</button>
+            <button type="button" data-ocr="remote">仅在线</button>
+          </div>
+          <p class="hint" id="ocrNote">本地 OCR 使用本机 Ollama 的 <code>glm-ocr</code>，不联网、不消耗 Key；自动模式会在线失败后回退本地。</p>
         </div>
 
         <div class="key-card">
@@ -213,7 +260,7 @@
             <b>解题模型 · LLM</b>
             <span class="key-state" id="llmState">未配置</span>
           </div>
-          <p class="hint">负责读题、推理、决定每个空写什么，并调度本地落笔工具。推荐 <code>deepseek-chat</code>；也可以直接复用识图模型。</p>
+          <p class="hint">负责读题、推理、决定每个空写什么，并调度本地落笔工具。推荐 <code>deepseek-chat</code>，可与识图模型共用同一个 Key。</p>
           <label class="field-label" for="llmBase">Base URL</label>
           <input type="text" id="llmBase" class="input" spellcheck="false" placeholder="https://api.deepseek.com/v1">
           <label class="field-label" for="llmModel">模型名</label>
@@ -287,6 +334,11 @@
       </div>
     </div>
     <div class="ans-body">
+      <aside class="ans-lib" id="ansTray">
+        <div class="side-title">答案块库</div>
+        <p class="ans-tray-hint">按住答案块拖到右边卷面对应位置</p>
+        <div class="ans-tray-list" id="ansTrayList"></div>
+      </aside>
       <div class="ans-stage" id="ansStage">
         <img id="ansImg" alt="作答结果">
         <div class="ans-layer" id="ansLayer"></div>
@@ -304,9 +356,9 @@
           <div class="side-title">潦草程度 <span id="ansSloppyNum">35%</span></div>
           <input type="range" id="ansSloppy" min="0" max="100" step="5" value="35">
         </div>
-        <p class="side-hint">定稿只按你调整后的框重新落笔，不再调用模型。</p>
+        <p class="side-hint">选择题已自动落笔，仍可拖动调整；非选择题从左侧答案块库拖到卷面。</p>
         <div class="side-block">
-          <div class="side-title">答案列表</div>
+          <div class="side-title">已摆放答案</div>
           <div class="ans-list" id="ansList"></div>
         </div>
       </aside>
@@ -316,6 +368,6 @@
 
 <div class="toast-wrap" id="toastWrap"></div>
 
-<script src="app.js?v=20261123n"></script>
+<script src="app.js?v=20261203d"></script>
 </body>
 </html>

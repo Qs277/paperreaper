@@ -61,9 +61,10 @@ function dataUrlToBlob(dataUrl) {
 const CONFIG_KEY = 'paperreaper-config-v1';
 
 const DEFAULTS = {
+  ocrEngine: 'local',
   vision: {
     base: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    model: 'qwen3-vl-plus',
+    model: 'qwen-vl-max',
     key: ''
   },
   llm: {
@@ -95,6 +96,7 @@ const TRACE_HINTS = {
 const state = {
   vision: { ...DEFAULTS.vision },
   llm: { ...DEFAULTS.llm },
+  ocrEngine: DEFAULTS.ocrEngine,
   pages: [],
   active: 0,
   output: 'agent',
@@ -106,9 +108,46 @@ const state = {
   requirement: '',
   reqScale: 1,
   fontProfile: null,
-  human: { accuracy: 95, correction: 35, neatness: 35, size: 120 },
+  human: {
+    accuracy: 95, correction: 35, neatness: 35, size: 120,
+    weight: 50, fixStyles: ['single', 'double', 'hline', 'horizontal']
+  },
+  tracePct: 60,
   busy: false
 };
+
+/* 当前卷子的题目数（用来把“涂改几处/痕迹几处”换算成具体数字） */
+function currentQCount(kind) {
+  const page = activePage();
+  const items = page?.agentLayout?.items;
+  let n = 0;
+  if (Array.isArray(items) && items.length) {
+    n = kind === 'choice'
+      ? items.filter(it => String(it.type || '').toLowerCase() === 'choice').length
+      : items.length;
+  } else {
+    const qs = page?.analysis?.questions;
+    if (Array.isArray(qs) && qs.length) {
+      n = kind === 'choice'
+        ? qs.filter(q => String(q.type || '').toLowerCase() === 'choice').length
+        : qs.length;
+    }
+  }
+  return n || 10;   // 还没扫描时按 10 题估算，滚动条也有反馈
+}
+
+function fixCount() {
+  return Math.round(clamp(Number(state.human.correction) || 0, 0, 100) / 100 * currentQCount());
+}
+
+function traceCount() {
+  return Math.round(clamp(Number(state.tracePct) || 0, 0, 100) / 100 * currentQCount());
+}
+
+function weightMul() {
+  // 滚动条 0~100 映射到笔宽 0.72~1.48 倍，全页所有字统一生效
+  return clamp(0.72 + (Number(state.human.weight) || 50) / 100 * 0.76, 0.6, 1.6);
+}
 
 function inkColor() {
   return (INK_TONES[state.inkTone] || INK_TONES.normal).color;
@@ -132,7 +171,18 @@ function styleProfile() {
     slant: clamp(0.02 + (neat - 55) / 100 * 0.07, -0.05, 0.10),
     baseline: clamp(1.30 - neat / 100 * 0.60, 0.65, 1.35),
     pressure: clamp(0.06 + (100 - neat) / 100 * 0.12, 0.06, 0.20),
-    stroke: tone === 'heavy' ? 1 : (tone === 'light' ? -1 : 0)
+    stroke: tone === 'heavy' ? 1 : (tone === 'light' ? -1 : 0),
+    // 字号：按用户设定的百分比在原始落笔位置等比放大，不做“塞进框里”的缩放
+    size_scale: clamp(size / 100, 0.8, 1.5),
+    // 正确率 / 涂改率 / 痕迹：交给引擎真正执行，而不是只写进提示词
+    accuracy: clamp(Number(state.human.accuracy) || 100, 0, 100),
+    correction: clamp(Number(state.human.correction) || 0, 0, 100),
+    weight: weightMul(),
+    fix_styles: Array.isArray(state.human.fixStyles) ? [...state.human.fixStyles] : [],
+    fix_count: fixCount(),
+    trace_count: traceCount(),
+    // 引擎按真实题数再算一次，避免前端还没拿到题数时差一两处
+    trace_pct: clamp(Number(state.tracePct) || 0, 0, 100)
   };
   const rgb = hexToRgb(inkColor());
   if (tone !== 'normal' && rgb) prof.ink = rgb;
@@ -154,18 +204,35 @@ function loadConfig() {
   state.llm.key = pick(saved?.llm?.key, DEFAULTS.llm.key);
   state.llm.base = pick(saved?.llm?.base, DEFAULTS.llm.base);
   state.llm.model = pick(saved?.llm?.model, DEFAULTS.llm.model);
-  if (/v4\.1/i.test(state.llm.model)) state.llm.model = DEFAULTS.llm.model;
-  // 识图恢复千问；若旧配置被改成了 DeepSeek，自动改回千问
+  // 在线识图固定用千问（qwen-vl）；旧配置里被迁到 deepseek 的识图设置改回来
+  const dsKey = pick(saved?.llm?.key, '');
   if (/deepseek/i.test(state.vision.base + ' ' + state.vision.model)) {
     state.vision.base = DEFAULTS.vision.base;
     state.vision.model = DEFAULTS.vision.model;
+    if (state.vision.key && state.vision.key === dsKey) state.vision.key = '';
   }
+  if (!state.vision.key && dsKey) state.vision.key = dsKey;
+  if (/deepseek/i.test(state.llm.base) || !state.llm.base) {
+    state.llm.model = DEFAULTS.llm.model;
+  }
+  // 解题模型换回 deepseek-chat：旧配置里残留的 deepseek-flash 一并迁移
+  if (/deepseek-flash/i.test(state.llm.model)) state.llm.model = DEFAULTS.llm.model;
   state.human.accuracy = Number.isFinite(saved?.accuracy) ? saved.accuracy : 95;
   state.human.correction = Number.isFinite(saved?.correction) ? saved.correction : 35;
   state.human.neatness = Number.isFinite(saved?.neatness) ? saved.neatness : 35;
   state.human.size = Number.isFinite(saved?.size) ? saved.size : 120;
+  state.human.weight = Number.isFinite(saved?.weight) ? saved.weight : 50;
+  const FIX_STYLES = ['single', 'double', 'hline', 'horizontal'];
+  state.human.fixStyles = Array.isArray(saved?.fixStyles)
+    ? saved.fixStyles.filter(x => FIX_STYLES.includes(x))
+    : [...FIX_STYLES];
   if (saved?.inkTone && INK_TONES[saved.inkTone]) state.inkTone = saved.inkTone;
   state.traceLevel = TRACE_LEVELS.includes(saved?.traceLevel) ? saved.traceLevel : 'more';
+  const lvlPct = { none: 0, less: 35, more: 65 };
+  state.tracePct = Number.isFinite(saved?.tracePct)
+    ? saved.tracePct : (lvlPct[state.traceLevel] ?? 60);
+  state.ocrEngine = ['auto', 'local', 'remote'].includes(saved?.ocrEngine)
+    ? saved.ocrEngine : DEFAULTS.ocrEngine;
   state.requirement = typeof saved?.requirement === 'string' ? saved.requirement : '';
   if (saved?.fontProfile && typeof saved.fontProfile === 'object') state.fontProfile = saved.fontProfile;
 }
@@ -174,12 +241,16 @@ function saveConfig(silent = false) {
   const payload = {
     vision: { ...state.vision },
     llm: { ...state.llm },
+    ocrEngine: state.ocrEngine,
     accuracy: state.human.accuracy,
     correction: state.human.correction,
     neatness: state.human.neatness,
     size: state.human.size,
+    weight: state.human.weight,
+    fixStyles: [...state.human.fixStyles],
     inkTone: state.inkTone,
     traceLevel: state.traceLevel,
+    tracePct: state.tracePct,
     requirement: state.requirement,
     fontProfile: state.fontProfile
   };
@@ -200,7 +271,38 @@ function syncSettingsUI() {
   $('#llmBase').value = state.llm.base;
   $('#llmModel').value = state.llm.model;
   $('#llmKey').value = state.llm.key;
+  syncOcrSeg();
   updateStatusChip();
+}
+
+function ocrEngineLabel() {
+  if (state.ocrEngine === 'local') return '本地 OCR';
+  if (state.ocrEngine === 'remote') return '仅在线';
+  return '自动';
+}
+
+function syncOcrSeg() {
+  document.querySelectorAll('#ocrSeg button').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.ocr === state.ocrEngine);
+  });
+  refreshOcrStatus();
+}
+
+async function refreshOcrStatus() {
+  const note = $('#ocrNote');
+  if (!note) return;
+  const base = state.ocrEngine === 'local'
+    ? '本地 OCR：本机 glm-ocr，不联网、不消耗 Key。'
+    : (state.ocrEngine === 'remote'
+      ? '仅在线：只用识图模型，不在本机跑 OCR。'
+      : '自动：在线优先，失败时回退本机 GLM-OCR。');
+  let extra = ' 本地 OCR 未就绪（需 Ollama + glm-ocr）。';
+  try {
+    const res = await fetchWithTimeout('/api/ocr-status', {}, 4000);
+    const data = await res.json().catch(() => ({}));
+    if (data.ready) extra = ' 本地 GLM-OCR 已就绪。';
+  } catch { /* 服务未启动时保持提示 */ }
+  note.textContent = base + extra;
 }
 
 function updateKeyState(sel, key) {
@@ -215,14 +317,23 @@ function updateStatusChip() {
   const text = $('#statusText');
   const v = (state.vision.key || '').trim();
   const l = (state.llm.key || '').trim();
-  updateKeyState('#visionState', v);
+  const local = state.ocrEngine === 'local';
+  if (local) {
+    const el = $('#visionState');
+    if (el) { el.textContent = '本地 OCR'; el.className = 'key-state ok'; }
+  } else {
+    updateKeyState('#visionState', v);
+  }
   updateKeyState('#llmState', l);
-  if (v && l) {
+  if ((v || local) && l) {
     chip.classList.add('ok');
-    text.textContent = `${state.vision.model} + ${state.llm.model}`;
+    text.textContent = local ? `本地 OCR + ${state.llm.model}` : `${state.vision.model} + ${state.llm.model}`;
   } else {
     chip.classList.remove('ok');
-    text.textContent = v ? '缺解题 Key' : (l ? '缺识图 Key' : '未配置模型 Key');
+    // 本地 OCR 时解题可以走 engine/.env，不把空 Key 当成未配置
+    text.textContent = local
+      ? '本地 OCR + 解题配置（engine/.env）'
+      : (l ? '缺识图 Key' : (v ? '缺解题 Key' : '未配置模型 Key'));
   }
 }
 
@@ -232,12 +343,55 @@ function syncHumanUI() {
   $('#corRange').value = h.correction;
   $('#accRange').value = h.accuracy;
   $('#neatRange').value = h.neatness;
+  if ($('#weightRange')) $('#weightRange').value = h.weight;
+  if ($('#traceRange')) $('#traceRange').value = state.tracePct;
   $('#sizeNum').textContent = h.size + '%';
-  $('#corNum').textContent = h.correction + '%';
   $('#accNum').textContent = h.accuracy + '%';
   $('#neatNum').textContent = h.neatness + '%';
+  if ($('#weightNum')) $('#weightNum').textContent = h.weight + '%';
+  $$('#fixGrid input').forEach(b => { b.checked = state.human.fixStyles.includes(b.value); });
+  syncPreview();
   syncInkUI();
   updateFontLock();
+}
+
+function sampleMetrics() {
+  // 按卷面当前显示比例 + 真实落笔字号换算，样例和卷子上的字保持同一比例
+  const im = $('#pageImg');
+  const dw = im ? im.getBoundingClientRect().width : 0;
+  const nw = im?.naturalWidth || 1275;
+  const scale = dw > 20 ? dw / nw : 0.5;
+  let base = 50;
+  const items = activePage()?.agentLayout?.items || [];
+  const vals = items.map(it => Number(it.size)).filter(v => v > 0).sort((a, b) => a - b);
+  if (vals.length) base = vals[Math.floor(vals.length / 2)];
+  const size = clamp(Number(state.human.size) || 120, 80, 150);
+  const px = clamp(base * size / 100 * scale, 8, 40);
+  // 真实笔宽是字体自带笔宽；1.0 倍时不额外加粗，只有 >1 才补，<1 用透明度示意
+  const wm = weightMul();
+  const extra = Math.max(0, (wm - 1) * base * 0.105 * scale);
+  return { px, extra, wm };
+}
+
+function syncPreview() {
+  const { px, extra, wm } = sampleMetrics();
+  const sample = $('#inkSample');
+  if (sample) {
+    sample.style.fontSize = px + 'px';
+    sample.style.webkitTextStroke = extra > 0.06 ? extra + 'px currentColor' : '0';
+    sample.style.opacity = String(clamp(0.78 + wm * 0.22, 0.82, 1));
+  }
+  const note = $('#inkNote');
+  if (note) note.textContent = `真实落笔比例 ≈ ${Math.round(px)}px`;
+  const n = currentQCount('choice');
+  const acc = clamp(Number(state.human.accuracy) || 0, 0, 100);
+  const ok = Math.floor(n * acc / 100);
+  const ap = $('#accPreview');
+  if (ap) ap.textContent = `${n} 道选择题：写对 ${ok} 道 / 写错 ${n - ok} 道`;
+  const cn = $('#corNum');
+  if (cn) cn.textContent = fixCount() + ' 处';
+  const tn = $('#traceNum');
+  if (tn) tn.textContent = traceCount() + ' 处';
 }
 
 function syncInkUI() {
@@ -253,7 +407,8 @@ function syncTraceUI() {
 
 function updateFontLock() {
   const learned = !!state.fontProfile;
-  $('#sizeRange').disabled = learned;
+  // 字号始终允许手动调，学来的字迹只作为默认值
+  $('#sizeRange').disabled = false;
   $('#neatRange').disabled = learned;
   $$('#inkSwatches button').forEach(b => { b.disabled = learned; });
 
@@ -1141,13 +1296,13 @@ async function analyzePage(page, keepBusy = false) {
 async function handleAnalyze() {
   const page = activePage();
   if (!page) return toast('请先上传图片', 'warn');
+  if (state.output === 'agent') {
+    await runAgentScan(page);   // 本地 OCR 模式不需要识图 Key
+    return;
+  }
   if (!state.vision.key.trim()) {
     switchTab('settings');
     return toast('请先在设置里填写识图模型的 API Key', 'warn');
-  }
-  if (state.output === 'agent') {
-    await runAgentScan(page);
-    return;
   }
   try {
     await analyzePage(page);
@@ -1507,10 +1662,16 @@ let agentRunning = false;
 
 async function runAgentStage(page, stage, plan, extra) {
   if (agentRunning) return toast('智能体正在运行，请先中止或等待完成', 'warn');
-  if (stage !== 'compose' && (!state.vision.key.trim() || !state.llm.key.trim())) {
+  // 识图 Key 留空时自动走本地 OCR；解题 Key 留空时由 engine/.env 的配置兜底
+  const ocrLocal = state.ocrEngine === 'local'
+    || (state.ocrEngine !== 'remote' && !state.vision.key.trim());
+  const missVision = stage === 'scan' && state.ocrEngine === 'remote'
+    && !state.vision.key.trim();
+  if (missVision) {
     switchTab('settings');
-    return toast('请先填好识图（千问）和解题（DeepSeek）两个 Key', 'warn');
+    return toast('“仅在线”要填识图 Key；改用本地 OCR 就不用 Key', 'warn');
   }
+  if (stage === 'scan') { page._ansSaved = null; page._ansBase = null; }
   agentRunning = true;
   const ctrl = new AbortController();
   agentAbort = ctrl;
@@ -1550,6 +1711,7 @@ async function runAgentStage(page, stage, plan, extra) {
           dir: extra?.dir || '',
           profile: styleProfile(),
           trace: state.traceLevel,
+          ocr: ocrLocal ? 'local' : state.ocrEngine,
           keys: {
             vision: { ...state.vision },
             llm: { ...state.llm }
@@ -1629,8 +1791,14 @@ async function runAgentStage(page, stage, plan, extra) {
       if (page.agentPreview) log('框选图：' + page.agentPreview);
       if (page.agentDoc) log('文档页：' + page.agentDoc);
       if (doneEvt.dir) log('扫描件/文档目录：' + doneEvt.dir);
-      log('第一轮完成：可直接拖动/缩放框，确认后点“作答”', 'ok');
-      toast('第一轮完成，调整框选后点作答', 'ok');
+      const pending = doneEvt.plan.pending || [];
+      if (pending.length) {
+        pending.forEach(it => log(`Q${it.q} 待处理：${it.reason}`, 'warn'));
+        toast(`已定位 ${planItems.length} 题，${pending.length} 题待处理，不会落笔`, 'warn');
+      } else {
+        log('第一轮完成：可直接拖动/缩放框，确认后点“作答”', 'ok');
+        toast('第一轮完成，调整框选后点作答', 'ok');
+      }
     } else if (stage === 'compose') {
       if (!doneEvt.result) throw new Error('定稿没有产出图片');
       page.result = doneEvt.result;
@@ -1647,10 +1815,14 @@ async function runAgentStage(page, stage, plan, extra) {
       toast('定稿完成，可导出', 'ok');
     } else {
       if (!doneEvt.result) throw new Error('智能体没有产出作答图，请看上方日志里的题号');
+      const prevLayout = page.agentLayout;
       page.result = doneEvt.result;
       page.calib = doneEvt.calib || '';
       page.agentDir = doneEvt.dir || '';
-      page.agentLayout = doneEvt.layout || null;
+      page.agentLayout = doneEvt.layout || prevLayout || null;
+      // 记住这一轮真正用的字迹配置，定稿重绘必须沿用同一套，不能只用编辑窗的默认值
+      page.agentProfile = styleProfile();
+      page.agentBlocks = Array.isArray(doneEvt.blocks) ? doneEvt.blocks : [];
       if (page.agentLayout && Array.isArray(page.agentLayout.items)) {
         page.analysis = {
           page_type: 'agent_layout',
@@ -1675,9 +1847,16 @@ async function runAgentStage(page, stage, plan, extra) {
       page.showGrid = false;
       renderAll();
       log('作答完成：结果图' + (doneEvt.calib ? ' + 校准图' : '（本次没有校准图）'), 'ok');
-      if (page.agentLayout) log('可以直接拖动/缩放框，调好后点「确认定稿」重新生成', 'ok');
-      toast(page.agentLayout ? '作答图已生成，可调位置后定稿' : '作答图已生成', 'ok');
-      if (page.agentLayout) openAnsEditor(page);
+      if (stage === 'compose') {
+        log('定稿已生成，可点「调整答案」再做二次调节', 'ok');
+        toast('定稿已生成', 'ok');
+      } else if (page.agentLayout) {
+        log('选择题已自动落笔；非选择题答案块在左侧答案块库，拖到卷面后点「确认位置，生成定稿」', 'ok');
+        toast('作答图已生成，可调位置后定稿', 'ok');
+        openAnsEditor(page);
+      } else {
+        toast('作答图已生成', 'ok');
+      }
     }
   } catch (e) {
     if (e.name === 'AbortError') {
@@ -1724,8 +1903,10 @@ function syncPlanFromBoxes(page) {
 
 async function runAgentRender(page) {
   if (!page.agentPlan) return toast('请先点“分析/扫描定位”生成框选图并确认', 'warn');
+  page._ansSaved = null;        // 新一轮作答，清掉上次的摆放
+  page._ansBase = null;
   syncPlanFromBoxes(page);
-  return runAgentStage(page, 'render', page.agentPlan);
+  return runAgentStage(page, 'render', page.agentPlan, { dir: page.agentDir });
 }
 
 /* 把用户拖动/缩放后的作答框写回布局，交给引擎脱机定稿 */
@@ -1750,10 +1931,18 @@ async function handleCompose() {
 
 /* ---------------- 作答结果编辑器 ---------------- */
 let ansItems = [];
+let ansBlocks = [];       // 非选择题手写块：未摆放的在托盘里
+
+function qLabel(v) {
+  return String(v ?? '').replace(/[（）()]/g, '').trim() || '?';
+}
 
 function ansLabel(it) {
   const t = String(it.type || '').toLowerCase();
-  if (t === 'work') return '过程';
+  if (t === 'work') {
+    const ln = (it.lines || [])[0];
+    return ln ? String(ln) : '过程';
+  }
   if (t === 'fraction') return `${it.num ?? ''}/${it.den ?? ''}`;
   return it.text || '答案';
 }
@@ -1780,16 +1969,46 @@ function renderAnsBoxes() {
     el.style.top = (b[1] * 100) + '%';
     el.style.width = Math.max(0.6, (b[2] - b[0]) * 100) + '%';
     el.style.height = Math.max(0.6, (b[3] - b[1]) * 100) + '%';
-    el.innerHTML = `<span class="tag">${escapeHtml(ansLabel(it))}</span>`
+    const rot = Number(it.rot || 0);
+    if (rot) el.style.transform = `rotate(${rot}deg)`;
+    el.innerHTML = `<span class="tag">第${escapeHtml(qLabel(it.label ?? it.q))}题</span>`
       + '<span class="grip"></span>';
-    el.addEventListener('pointerdown', ev => startAnsDrag(
-      ev, i, el, ev.target.classList.contains('grip') ? 'resize' : 'move'));
+    if (it._preview) {
+      el.classList.add('ans-box-ink');
+      el.style.backgroundImage = `url("${it._preview}")`;
+      el.style.backgroundSize = '100% 100%';
+      el.style.backgroundRepeat = 'no-repeat';
+      const rm = document.createElement('span');
+      rm.className = 'ans-remove';
+      rm.textContent = '×';
+      rm.title = '撤回托盘';
+      rm.addEventListener('pointerdown', ev => ev.stopPropagation());
+      rm.addEventListener('click', ev => {
+        ev.stopPropagation();
+        const blk = ansBlocks.find(b => b.q === it._bq && b.idx === it._bidx);
+        if (blk) blk.placed = false;
+        ansItems = ansItems.filter(x => x !== it);
+        renderAnsBoxes();
+        renderAnsTray();
+      });
+      el.appendChild(rm);
+    }
+    const rt = document.createElement('span');
+    rt.className = 'ans-rot';
+    rt.textContent = '↻';
+    rt.title = '拖动旋转';
+    rt.addEventListener('pointerdown', ev => startAnsDrag(ev, i, el, 'rotate'));
+    el.appendChild(rt);
+    el.addEventListener('pointerdown', ev => {
+      if (ev.target.classList.contains('ans-rot')) return;
+      startAnsDrag(ev, i, el, ev.target.classList.contains('grip') ? 'resize' : 'move');
+    });
     ly.appendChild(el);
   });
   const list = $('#ansList');
   if (list) {
     list.innerHTML = ansItems.map(it =>
-      `<div><span>第${escapeHtml(it.q)}题</span><b>${escapeHtml(ansLabel(it))}</b></div>`
+      `<div><span>第${escapeHtml(qLabel(it.label ?? it.q))}题</span><b>${escapeHtml(ansLabel(it))}</b></div>`
     ).join('') || '<div>暂无答案</div>';
   }
 }
@@ -1802,10 +2021,25 @@ function startAnsDrag(e, i, el, mode) {
   if (rect.width < 10 || rect.height < 10) return;
   const start = [...(ansItems[i].box || [0.5, 0.5, 0.55, 0.52])];
   const sx = e.clientX, sy = e.clientY;
+  const cx0 = rect.left + (start[0] + start[2]) / 2 * rect.width;
+  const cy0 = rect.top + (start[1] + start[3]) / 2 * rect.height;
+  const a0 = Math.atan2(sy - cy0, sx - cx0);
+  const rotStart = Number(ansItems[i].rot || 0);
   try { el.setPointerCapture(e.pointerId); } catch { /* 老浏览器忽略 */ }
   const onMove = ev => {
     const r = ly.getBoundingClientRect();
     if (r.width < 10 || r.height < 10) return;
+    if (mode === 'rotate') {
+      const cx = r.left + (start[0] + start[2]) / 2 * r.width;
+      const cy = r.top + (start[1] + start[3]) / 2 * r.height;
+      let deg = rotStart + (Math.atan2(ev.clientY - cy, ev.clientX - cx) - a0) * 180 / Math.PI;
+      deg = Math.round(deg);
+      if (deg > 180) deg -= 360;
+      if (deg < -180) deg += 360;
+      ansItems[i].rot = deg;
+      el.style.transform = `rotate(${deg}deg)`;
+      return;
+    }
     // 用“起点 + 总位移”计算，避免逐帧累计带来的比例误差
     const dx = (ev.clientX - sx) / r.width;
     const dy = (ev.clientY - sy) / r.height;
@@ -1822,6 +2056,10 @@ function startAnsDrag(e, i, el, mode) {
     }
     const box = b.map(v => Math.round(v * 10000) / 10000);
     ansItems[i].box = box;
+    if (mode === 'resize' && ansItems[i]._h0) {
+      const baseSize = Number(ansItems[i]._baseSize || 36);
+      ansItems[i].size = clamp(baseSize * (box[3] - box[1]) / ansItems[i]._h0, 12, 120);
+    }
     // 拖拽过程中只改当前元素，不重建 DOM，保证和鼠标 1:1
     el.style.left = (box[0] * 100) + '%';
     el.style.top = (box[1] * 100) + '%';
@@ -1840,6 +2078,84 @@ function startAnsDrag(e, i, el, mode) {
   document.addEventListener('pointercancel', onUp);
 }
 
+function renderAnsTray() {
+  const list = $('#ansTrayList');
+  if (!list) return;
+  const left = ansBlocks.filter(b => !b.placed);
+  list.innerHTML = '';
+  if (!left.length) {
+    list.innerHTML = '<div class="side-hint">没有待摆放的答案块</div>';
+  }
+  left.forEach(b => {
+    const card = document.createElement('div');
+    card.className = 'ans-card';
+    card.title = '按住拖到卷面上摆放';
+    card.innerHTML = `<span class="ans-card-q">第${escapeHtml(qLabel(b.label ?? b.q))}题</span>`
+      + `<img src="${b.url}" alt="">`;
+    card.addEventListener('pointerdown', ev => startTrayDrag(ev, b));
+    list.appendChild(card);
+  });
+  const meta = $('#ansMeta');
+  if (meta && ansBlocks.length) {
+    meta.textContent = left.length
+      ? `还有 ${left.length} 个答案块没摆 · 从左侧答案块库拖到卷面，拖右下角改大小`
+      : '答案块已摆完 · 点“确认位置，生成定稿”';
+  }
+}
+
+/* 从托盘拖一个手写答案块到卷面 */
+function startTrayDrag(e, b) {
+  const ly = $('#ansLayer'), im = $('#ansImg');
+  if (!ly || !im) return;
+  e.preventDefault();
+  const r = ly.getBoundingClientRect();
+  if (r.width < 20 || r.height < 20) return toast('卷面还没加载好，稍等再拖', 'warn');
+  const ghost = document.createElement('img');
+  ghost.className = 'ans-ghost';
+  ghost.src = b.url;
+  // 幽灵图按“最终框在卷面上的真实大小”显示，并且中心跟着指针，落下时零跳变
+  const W = im.naturalWidth || 1275, H = im.naturalHeight || 1700;
+  const gw = Math.max(20, (b.w || 140) / W * r.width);
+  const gh = Math.max(12, (b.h || 70) / H * r.height);
+  ghost.style.width = gw + 'px';
+  ghost.style.height = gh + 'px';
+  ghost.style.transform = 'translate(-50%, -50%)';
+  ghost.style.left = e.clientX + 'px';
+  ghost.style.top = e.clientY + 'px';
+  document.body.appendChild(ghost);
+  const move = ev => {
+    ghost.style.left = ev.clientX + 'px';
+    ghost.style.top = ev.clientY + 'px';
+  };
+  const up = ev => {
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', up);
+    document.removeEventListener('pointercancel', up);
+    ghost.remove();
+    if (ev.clientX < r.left || ev.clientX > r.right ||
+        ev.clientY < r.top || ev.clientY > r.bottom) return;
+    const W = im.naturalWidth || 1275, H = im.naturalHeight || 1700;
+    const wN = clamp((b.w || 140) / W, 0.01, 0.98);
+    const hN = clamp((b.h || 70) / H, 0.006, 0.98);
+    const bx = (ev.clientX - r.left) / r.width;
+    const by = (ev.clientY - r.top) / r.height;
+    const x0 = clamp(bx - wN / 2, 0, 1 - wN);
+    const y0 = clamp(by - hN / 2, 0, 1 - hN);
+    b.placed = true;
+    ansItems.push({
+      q: b.q, label: b.label ?? b.q, type: 'work', lines: b.lines, size: b.size || 36,
+      box: [x0, y0, x0 + wN, y0 + hN].map(v => Math.round(v * 10000) / 10000),
+      rot: 0, blockFile: b.file, _preview: b.url, _bq: b.q, _bidx: b.idx,
+      _h0: hN, _baseSize: b.size || 36
+    });
+    renderAnsBoxes();
+    renderAnsTray();
+  };
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', up);
+  document.addEventListener('pointercancel', up);
+}
+
 function answerProfile() {
   const neat = clamp(Number($('#ansSloppy')?.value ?? 35), 0, 100) / 100;
   const inks = { heavy: [13, 13, 13], normal: [28, 28, 28], light: [59, 59, 59] };
@@ -1849,7 +2165,12 @@ function answerProfile() {
     slant: 0.01 + neat * 0.09,
     pressure: 0.05 + neat * 0.13,
     baseline: 0.90 + neat * 0.45,
-    stroke: state.ansInk === 'heavy' ? 1 : (state.ansInk === 'light' ? -1 : 0)
+    stroke: state.ansInk === 'heavy' ? 1 : (state.ansInk === 'light' ? -1 : 0),
+    weight: weightMul(),
+    // 定稿重绘时沿用同一套涂改设置，预览和定稿才不会一个有一个没有
+    correction: clamp(Number(state.human.correction) || 0, 0, 100),
+    fix_styles: Array.isArray(state.human.fixStyles) ? [...state.human.fixStyles] : [],
+    fix_count: fixCount()
   };
 }
 
@@ -1857,8 +2178,23 @@ function openAnsEditor(page) {
   const ed = $('#ansEditor');
   if (!ed) return toast('页面还是旧版，请 Ctrl+F5 强制刷新', 'warn');
   if (!page || !page.result) return toast('先点「一键作答」生成结果', 'warn');
-  const items = page.agentLayout?.items;
-  ansItems = Array.isArray(items) ? JSON.parse(JSON.stringify(items)) : [];
+  const saved = page._ansSaved;
+  if (saved && Array.isArray(saved.items)) {
+    ansItems = JSON.parse(JSON.stringify(saved.items));
+    ansBlocks = JSON.parse(JSON.stringify(saved.blocks || []));
+  } else {
+    const items = page.agentLayout?.items;
+    ansItems = (Array.isArray(items) ? JSON.parse(JSON.stringify(items)) : [])
+      .filter(it => Array.isArray(it.box) && it.box.length === 4);
+    ansBlocks = (Array.isArray(page.agentBlocks) ? page.agentBlocks : [])
+      .map(b => ({ ...b, placed: false }));
+    // 旧布局里已经摆好的手写块，重新打开时保持原位
+    ansItems.forEach(it => {
+      if ((it.type || '').toLowerCase() !== 'work' || !it._preview) return;
+      const blk = ansBlocks.find(b => b.q === it._bq && b.idx === it._bidx);
+      if (blk) blk.placed = true;
+    });
+  }
   // 默认沿用已学习的字迹风格，用户仍可在右侧改
   const neat = clamp(Number(state.fontProfile?.neatness ?? state.human.neatness ?? 35), 0, 100);
   if ($('#ansSloppy')) {
@@ -1869,12 +2205,10 @@ function openAnsEditor(page) {
   $$('#ansInkSeg button').forEach(b =>
     b.classList.toggle('active', b.dataset.ink === state.ansInk));
   ed.hidden = false;
-  $('#ansMeta').textContent = ansItems.length
-    ? `${ansItems.length} 个答案 · 拖动框移动，拖右下角改大小`
-    : '可拖动调整';
-  const refresh = () => { syncAnsLayer(); renderAnsBoxes(); };
+  $('#ansMeta').textContent = '从左侧答案块库把答案拖到卷面，拖右下角调大小、右侧蓝色 ↻ 旋转，再点“确认位置，生成定稿”';
+  const refresh = () => { syncAnsLayer(); renderAnsBoxes(); renderAnsTray(); };
   $('#ansImg').onload = refresh;
-  $('#ansImg').src = page.result;
+  $('#ansImg').src = (saved && page._ansBase) ? page._ansBase : page.result;
   page._ansRefresh = refresh;
   setTimeout(refresh, 60);
 }
@@ -1884,7 +2218,18 @@ async function composeFromEditor() {
   if (!page || !page.agentLayout) return toast('还没有可定稿的作答结果', 'warn');
   const base = JSON.parse(JSON.stringify(page.agentLayout));
   base.items = JSON.parse(JSON.stringify(ansItems));
-  base.profile = answerProfile();
+  // 先用作答时那套配置打底，再叠加编辑窗的墨色/潦草，保证定稿和预览同一支笔
+  const renderProf = (page.agentProfile && typeof page.agentProfile === 'object')
+    ? { ...page.agentProfile } : styleProfile();
+  base.profile = { ...renderProf, ...answerProfile() };
+  // 记住这次摆放，定稿后可继续二次调节
+  page._ansBase = page.result;       // 二次调节时显示未落块的底图，避免笔迹叠影
+  page._ansSaved = {
+    items: JSON.parse(JSON.stringify(ansItems)),
+    blocks: JSON.parse(JSON.stringify(ansBlocks))
+  };
+  const ed = $('#ansEditor');
+  if (ed) ed.hidden = true;          // 先退回主界面，再生成定稿
   await runAgentStage(page, 'compose', null, { layout: base, dir: page.agentDir || '' });
 }
 
@@ -1932,7 +2277,7 @@ async function handleAuto() {
     if (!page.agentPlan) await runAgentStage(page, 'scan');
     if (page.agentPlan) {
       syncPlanFromBoxes(page);
-      await runAgentStage(page, 'render', page.agentPlan);
+      await runAgentStage(page, 'render', page.agentPlan, { dir: page.agentDir });
     }
     return;
   }
@@ -2161,6 +2506,7 @@ function renderAll() {
   updateButtons();
   updateHint();
   updateReqPreview();
+  syncPreview();
   fillGridAnswers();
   const p = activePage();
   const badge = $('#gridBadge');
@@ -2620,22 +2966,34 @@ async function handleTest() {
   setBusy(true, '正在测试两个 Key…');
   log('测试连接：识图模型 / 解题模型');
   try {
+    const localMode = state.ocrEngine === 'local';
     const res = await fetchWithTimeout('/api/test-keys', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ vision: state.vision, llm: state.llm })
+      body: JSON.stringify({ vision: localMode ? {} : state.vision, llm: state.llm })
     }, 60000);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     let bad = 0;
-    for (const [name, r] of [['识图', data.vision], ['解题', data.llm]]) {
+    const pairs = localMode ? [['解题', data.llm]] : [['识图', data.vision], ['解题', data.llm]];
+    for (const [name, r] of pairs) {
       if (r?.ok) log(`${name}模型连接成功${r.count ? `（可用模型 ${r.count} 个）` : ''}`, 'ok');
       else {
         bad++;
         log(`${name}模型连接失败：${r?.error || '未知错误'}`, 'err');
       }
     }
-    toast(bad ? `${bad} 个 Key 测试失败` : '两个 Key 都可用', bad ? 'error' : 'ok');
+    if (localMode) {
+      try {
+        const st = await (await fetchWithTimeout('/api/ocr-status', {}, 4000)).json();
+        if (st.ready) log('本地 OCR 已就绪：Ollama · glm-ocr', 'ok');
+        else { bad++; log('本地 OCR 未就绪：请安装 Ollama 并执行 ollama pull glm-ocr', 'err'); }
+      } catch {
+        bad++;
+        log('本地 OCR 状态检查失败：本地服务未启动？', 'err');
+      }
+    }
+    toast(bad ? `${bad} 项测试失败` : (localMode ? '解题 Key 可用，本地 OCR 已就绪' : '两个 Key 都可用'), bad ? 'error' : 'ok');
   } catch (e) {
     log('测试失败：' + e.message, 'err');
     toast(e.message, 'error');
@@ -2742,13 +3100,30 @@ function bindEvents() {
   $('#accRange').addEventListener('input', e => {
     state.human.accuracy = Number(e.target.value);
     $('#accNum').textContent = state.human.accuracy + '%';
+    syncPreview();
     saveConfig(true);
   });
   $('#corRange').addEventListener('input', e => {
     state.human.correction = Number(e.target.value);
-    $('#corNum').textContent = state.human.correction + '%';
+    syncPreview();
     saveConfig(true);
   });
+  if ($('#weightRange')) $('#weightRange').addEventListener('input', e => {
+    state.human.weight = Number(e.target.value);
+    $('#weightNum').textContent = state.human.weight + '%';
+    syncPreview();
+    saveConfig(true);
+  });
+  if ($('#traceRange')) $('#traceRange').addEventListener('input', e => {
+    state.tracePct = Number(e.target.value);
+    state.traceLevel = traceCount() > 0 ? 'more' : 'none';
+    syncPreview();
+    saveConfig(true);
+  });
+  $$('#fixGrid input').forEach(b => b.addEventListener('change', () => {
+    state.human.fixStyles = $$('#fixGrid input').filter(x => x.checked).map(x => x.value);
+    saveConfig(true);
+  }));
   $('#neatRange').addEventListener('input', e => {
     state.human.neatness = Number(e.target.value);
     $('#neatNum').textContent = state.human.neatness + '%';
@@ -2757,6 +3132,7 @@ function bindEvents() {
   $('#sizeRange').addEventListener('input', e => {
     state.human.size = Number(e.target.value);
     $('#sizeNum').textContent = state.human.size + '%';
+    syncPreview();
     saveConfig(true);
   });
 
@@ -2883,6 +3259,13 @@ function bindEvents() {
     input.type = show ? 'text' : 'password';
     btn.textContent = show ? '隐藏' : '显示';
   }));
+  $$('#ocrSeg button').forEach(btn => btn.addEventListener('click', () => {
+    state.ocrEngine = ['auto', 'local', 'remote'].includes(btn.dataset.ocr)
+      ? btn.dataset.ocr : 'auto';
+    saveConfig(true);
+    syncOcrSeg();
+    log(`识图引擎切换为：${ocrEngineLabel()}`, 'ok');
+  }));
   $('#btnSave').addEventListener('click', () => {
     readSettings();
     saveConfig();
@@ -2931,8 +3314,12 @@ function init() {
   updateReqPreview();
   renderAll();
 
-  if (!state.vision.key.trim() || !state.llm.key.trim()) {
-    log('还缺模型 Key：请到「设置配置」分别填识图模型和解题模型。', 'warn');
+  const missVision = !state.vision.key.trim() && state.ocrEngine !== 'local';
+  const missLlm = !state.llm.key.trim();
+  if (missVision || missLlm) {
+    log(missVision
+      ? '还缺模型 Key：在线识图要填千问，解题要填解题模型；识图切到“本地 OCR”可免识图 Key。'
+      : '还缺解题模型 Key：请到「设置配置」填写，识别可以用本地 OCR。', 'warn');
   } else {
     log(`已加载模型：${state.vision.model} + ${state.llm.model}`, 'ok');
   }

@@ -10,6 +10,7 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
@@ -53,12 +54,71 @@ def _pick_font(ch, font_path, rng, p=0.20):
     return opts[int(rng.integers(0, len(opts)))] if opts else font_path
 
 
+_REF_STROKE = {}
+
+
+def _stroke_px(layer):
+    """用距离变换估笔画宽度（像素）。"""
+    a = np.asarray(layer.getchannel('A'))
+    mask = (a > 110).astype(np.uint8)
+    if int(mask.sum()) < 6:
+        return 0.0
+    dist = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+    return float(dist[mask > 0].mean()) * 4.0
+
+
+def _ref_stroke(size_px):
+    """主字体在该字号下的标准笔宽，所有字体都向它看齐。"""
+    n = max(8, int(size_px))
+    if n not in _REF_STROKE:
+        try:
+            f = ImageFont.truetype(FONT, n)
+            img = Image.new('RGBA', (n * 4, n * 4), (0, 0, 0, 0))
+            ImageDraw.Draw(img).text((n, n), '国', font=f, fill=(0, 0, 0, 255))
+            _REF_STROKE[n] = _stroke_px(img)
+        except Exception:
+            _REF_STROKE[n] = 0.0
+    return _REF_STROKE[n]
+
+
+def _normalize_weight(layer, target, max_iter=3):
+    """把字形粗细拉齐到目标笔宽：不管来自中文字体、符号字体还是上标字体。"""
+    if target <= 0:
+        return layer
+    a = layer.getchannel('A')
+    for _ in range(max_iter):
+        t = _stroke_px(layer)
+        if t <= 0:
+            break
+        if t < target * 0.88:
+            a = a.filter(ImageFilter.MaxFilter(3))
+        elif t > target * 1.12:
+            a = a.filter(ImageFilter.MinFilter(3))
+        else:
+            break
+        layer.putalpha(a)
+    return layer
+
+
+def _ink_floor(layer, gamma=0.72, min_alpha=150, cut=40, core=120):
+    """保证字芯够实，但不去抬抗锯齿边缘——否则字周围会出现一圈黑虚线。"""
+    a = np.array(layer.getchannel('A'), dtype=np.float32)
+    a = 255.0 * np.power(a / 255.0, gamma)
+    a[a < cut] = 0.0
+    # 只抬“字芯”，半透明的边缘保持平滑过渡
+    a = np.where(a >= core, np.maximum(a, min_alpha), a)
+    layer.putalpha(Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)))
+    return layer
+
+
 def _grain(layer, strength=0.16):
     """给铅笔字加纸面颗粒，让笔画有轻重不均的铅笔感。"""
     a = np.array(layer.split()[3], dtype=np.float32)
     rng = np.random.default_rng(11)
     noise = np.clip(rng.normal(1.0, strength, a.shape), 0.75, 1.0)
-    layer.putalpha(Image.fromarray(np.clip(a * noise, 0, 255).astype(np.uint8)))
+    # 颗粒只作用在字芯，边缘保持干净，避免出现毛刺/虚线状描边
+    a = np.where(a >= 100, a * noise, a)
+    layer.putalpha(Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)))
     return layer
 
 
@@ -77,6 +137,8 @@ def text_layer(text, size, font_path, erode, ink=INK, grain=False, thicken=0, ji
     for _ in range(thicken):
         a = a.filter(ImageFilter.MaxFilter(3))
     layer.putalpha(a)
+    wmul = float((profile or {}).get('weight', 1.0))
+    layer = _normalize_weight(layer, _ref_stroke(int(size * S)) * wmul)
     layer = layer.resize((max(1, layer.width // S), max(1, layer.height // S)), Image.LANCZOS)
     # 与逐字路径一致：压深抗锯齿边缘，避免分数等非逐字文本发浅
     la = np.array(layer.split()[3], dtype=np.float32)
@@ -85,7 +147,7 @@ def text_layer(text, size, font_path, erode, ink=INK, grain=False, thicken=0, ji
     layer = layer.crop(b) if b else layer
     if grain:
         layer = _grain(layer)
-    return layer
+    return _ink_floor(layer)
 
 
 def _elastic(g, rng, amp):
@@ -146,6 +208,8 @@ def _jitter_layer(text, size, font_path, erode, ink, grain, thicken, seed, profi
     if prof.get('ink') and not grain:
         ink = tuple(prof['ink'])
     thicken = max(0, thicken + stroke_extra)
+    # 全页统一笔宽：目标是主字体在这个字号下的笔宽，符号/上标字体也拉齐
+    target = _ref_stroke(int(size * S)) * float(prof.get('weight', 1.0))
     for i, ch in enumerate(text):
         fp = _pick_font(ch, font_path, rng, pvar)
         fs = max(8, int(size * S * float(rng.uniform(0.97, 1.03))))
@@ -178,6 +242,8 @@ def _jitter_layer(text, size, font_path, erode, ink, grain, thicken, seed, profi
         # 低频弹性形变：让两个相同字母的轮廓也不一样（幅度独立，不能覆盖基线幅度）
         e_amp = max(1.0, min(3.0, 0.05 * min(g.size)))
         g = _elastic(g, rng, e_amp)
+        # 缩放/旋转/形变之后再归一，保证最终落在纸上的笔宽一致
+        g = _normalize_weight(g, target)
 
         # 基线：低频正弦 + 缓慢漂移 + 极小逐字噪声，避免一条死直线
         drift += float(rng.normal(0.0, 0.010 * size * S))
@@ -211,7 +277,7 @@ def _jitter_layer(text, size, font_path, erode, ink, grain, thicken, seed, profi
     line.putalpha(Image.fromarray(np.clip(255.0 * np.power(la / 255.0, 0.65), 0, 255).astype(np.uint8)))
     if grain:
         line = _grain(line)
-    return line
+    return _ink_floor(line)
 
 
 def fit_layer(layer, w, h):

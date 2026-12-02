@@ -9,16 +9,16 @@
   Glob/LS         -> list_files
   记忆 AGENTS.md  -> append_memory
 
-用法（单模型，视觉模型自己调工具）：
-  set LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+用法（单模型，DeepSeek-V4.1-Flash-1017 自带视觉）：
+  set LLM_BASE_URL=https://api.deepseek.com/v1
   set LLM_API_KEY=sk-xxxx
-  set LLM_MODEL=qwen-vl-max-latest
+  set LLM_MODEL=deepseek-chat
   python agent_runtime.py --image 试卷.jpg --task "识别并作答这张卷子"
 
-用法（双模型 B 方案：视觉看图 + DeepSeek 解题/调工具）：
-  set VISION_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+用法（双模型 B 方案：识图用 deepseek-flash，解题用 deepseek-chat）：
+  set VISION_BASE_URL=https://api.deepseek.com/v1
   set VISION_API_KEY=sk-xxxx
-  set VISION_MODEL=qwen-vl-max-latest
+  set VISION_MODEL=deepseek-flash
   set LLM_BASE_URL=https://api.deepseek.com/v1
   set LLM_API_KEY=sk-xxxx
   set LLM_MODEL=deepseek-chat
@@ -36,9 +36,11 @@ import base64
 import io
 import json
 import os
+import random
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -67,6 +69,9 @@ def _safe_path(p, workspace):
     return q
 
 
+_ENV_FILE = {}
+
+
 def _load_env():
     """从 engine/.env 读取配置，避免把 Key 写进对话或代码。"""
     p = TOOL_DIR / '.env'
@@ -77,7 +82,20 @@ def _load_env():
         if not line or line.startswith('#') or '=' not in line:
             continue
         k, v = line.split('=', 1)
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        _ENV_FILE[k] = v
+        os.environ.setdefault(k, v)
+
+
+def _env_file_cfg(kind):
+    """engine/.env 里的备用配置（前端 Key 失效时兜底）。"""
+    prefix = 'VISION_' if kind == 'vision' else 'LLM_'
+    return {
+        'base': _ENV_FILE.get(prefix + 'BASE_URL', ''),
+        'key': _ENV_FILE.get(prefix + 'API_KEY', ''),
+        'model': _ENV_FILE.get(prefix + 'MODEL', ''),
+    }
 
 
 def _image_data_url(path, max_side=1600):
@@ -90,6 +108,71 @@ def _image_data_url(path, max_side=1600):
     im.save(buf, format='JPEG', quality=92)
     b64 = base64.b64encode(buf.getvalue()).decode()
     return f'data:image/jpeg;base64,{b64}'
+
+
+def _chat_text(url, headers, payload, timeout=300, tries=3):
+    """调用 chat/completions，返回 (status, text)。
+
+    先走 SSE 流式（长请求更稳）；流式被中间层掐断或返回空内容时，
+    再退到非流式重试。连接错误按 2s / 4s 退避。
+    """
+    last = ''
+    for mode in ('stream', 'plain'):
+        for attempt in range(tries):
+            try:
+                body = dict(payload)
+                body['stream'] = (mode == 'stream')
+                with requests.post(url, headers=headers, json=body, timeout=timeout,
+                                   stream=(mode == 'stream')) as r:
+                    if r.status_code >= 400:
+                        last = f'HTTP {r.status_code}: {r.text[:400]}'
+                        # 4xx 是请求本身的问题，换流式/非流式也没用
+                        if r.status_code < 500:
+                            return r.status_code, last
+                        if attempt + 1 < tries:
+                            time.sleep(1.5 * (attempt + 1))
+                            continue
+                        break
+                    ctype = (r.headers.get('Content-Type') or '').lower()
+                    if 'text/event-stream' not in ctype:
+                        data = r.json()
+                        msg = (data.get('choices') or [{}])[0].get('message') or {}
+                        text = msg.get('content') or msg.get('reasoning_content') or ''
+                        if text.strip():
+                            return 200, text
+                        last = f'空响应（{mode}）'
+                        break
+                    parts, reason = [], []
+                    for raw in r.iter_lines():
+                        if not raw:
+                            continue
+                        line = raw.decode('utf-8', 'replace')
+                        if line.startswith('data:'):
+                            line = line[5:].strip()
+                        if not line or line == '[DONE]':
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        delta = (obj.get('choices') or [{}])[0].get('delta') or {}
+                        if delta.get('content'):
+                            parts.append(delta['content'])
+                        elif delta.get('reasoning_content'):
+                            reason.append(delta['reasoning_content'])
+                    text = ''.join(parts) or ''.join(reason)
+                    if text.strip():
+                        return 200, text
+                    last = f'空响应（{mode}）'
+                    break
+            except requests.exceptions.RequestException as ex:
+                last = str(ex)
+                if attempt + 1 < tries:
+                    print(f'[net] 连接被中断（{mode}），重试 {attempt + 1}/{tries} …')
+                    time.sleep(2.0 * (attempt + 1))
+        if mode == 'stream':
+            print('[net] 流式读取失败，改用非流式重试 …')
+    return 0, last or 'network error'
 
 
 ALLOWED_CMDS = {'python', 'python.exe', 'dir', 'get-childitem', 'type',
@@ -339,11 +422,19 @@ def chat(messages, base_url, api_key, model, timeout=120):
         base_url.rstrip('/') + '/chat/completions',
         headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
         json={'model': model, 'messages': messages, 'tools': TOOLS,
-              'tool_choice': 'auto', 'temperature': 0.0},
+              'tool_choice': 'auto', 'temperature': 0.0, **_model_tuning(model)},
         timeout=timeout,
     )
     r.raise_for_status()
     return r.json()['choices'][0]['message']
+
+
+def _model_tuning(model):
+    """各家接口的参数限制不同：Kimi K3 系列只接受 temperature=1（实测传 0.6 会 400）。"""
+    m = str(model or '').lower()
+    if m.startswith('kimi') or m.startswith('moonshot'):
+        return {'temperature': 1, 'reasoning_effort': 'low'}
+    return {}
 
 
 def _vision_cfg():
@@ -359,16 +450,19 @@ def vision_describe(path, question, cfg):
     url = cfg['base'].rstrip('/') + '/chat/completions'
     payload = {
         'model': cfg['model'], 'temperature': 0.1, 'max_tokens': 6000,
+        'reasoning_effort': 'none', **_model_tuning(cfg['model']),
         'messages': [{'role': 'user', 'content': [
             {'type': 'text', 'text': question},
             {'type': 'image_url', 'image_url': {'url': _image_data_url(path)}},
         ]}],
     }
-    r = requests.post(url, headers={
+    status, txt = _chat_text(url, headers={
         'Authorization': f"Bearer {cfg['key'] or 'ollama'}",
-        'Content-Type': 'application/json'}, json=payload, timeout=180)
-    r.raise_for_status()
-    return r.json()['choices'][0]['message'].get('content') or ''
+        'Content-Type': 'application/json'}, payload=payload, timeout=180)
+    if status >= 400:
+        raise RuntimeError(f'视觉模型调用失败：{txt[:300]}')
+    return txt
+
 
 
 def _read_agents_md(workspace, limit=6000):
@@ -437,7 +531,7 @@ FAST_SOLVE_PROMPT = """你是数学解题器。根据题目逐题给出最终答
 2. 填空只写最终值；纯分数写 a/b；禁止 LaTeX（不许出现 \\frac、\\sqrt、$），
    上标用 ^2，根号用 sqrt()，乘号用 *，小于等于用 <=。
 3. work 写 4~8 行完整过程，每行不超过 34 个字，结论单独一行；证明题必须写出关键定理。
-4. 必须覆盖所有题号，不确定也要给最可能的答案。
+4. 必须覆盖所有题号。若题干或选项缺失到不足以判断，保留该题号，answer 写空字符串；不得猜答案。
 5. 填空题若答案含参数范围，必须验证边界（等号）能否取到；
    含幂/上标（如 x_n^n）时不要漏掉指数。
 6. 遇到 lim x_n^(y_n)（1^∞ 型）必须先取对数：x_n^(y_n)=e^(y_n ln x_n)。
@@ -477,10 +571,52 @@ def _extract_json(text):
     return None
 
 
+_MATRIX_ENV = re.compile(
+    r'\\begin\{((?:p|b|B|v|V)?matrix)\}(.*?)\\end\{\1\}', re.S)
+_ARRAY_ENV = re.compile(r'\\begin\{array\}\{[^{}]*\}(.*?)\\end\{array\}', re.S)
+_MATRIX_DOTS = (('\\cdots', '…'), ('\\vdots', '⋮'), ('\\ddots', '⋱'),
+                ('\\ldots', '…'), ('\\dots', '…'))
+
+
+def _matrix_lines(body):
+    """矩阵环境内容排成“每行一个 [ .. ]”，按列对齐，别把 & \\\\ 当字写上去。"""
+    rows = []
+    for raw in re.split(r'\\\\', body):
+        if not raw.strip():
+            continue
+        cells = []
+        for cell in raw.split('&'):
+            t = cell
+            for a, b in _MATRIX_DOTS:
+                t = t.replace(a, b)
+            t = (t.replace('\\left', '').replace('\\right', '')
+                 .replace('{', '').replace('}', ''))
+            t = re.sub(r'\\[a-zA-Z]+', '', t)
+            cells.append(re.sub(r'\s+', ' ', t).strip())
+        rows.append(cells)
+    if not rows:
+        return ''
+    ncol = max(len(r) for r in rows)
+    widths = [0] * ncol
+    for r in rows:
+        for i, c in enumerate(r):
+            widths[i] = max(widths[i], len(c))
+    out = []
+    for r in rows:
+        cells = [(r[i] if i < len(r) else '').ljust(widths[i]) for i in range(ncol)]
+        out.append('[' + '  '.join(cells).rstrip() + ']')
+    return '\n'.join(out)
+
+
 def _normalize_math(s):
     """把 LaTeX 和特殊字符转成字体能写的写法。"""
     s = str(s or '').strip().replace('$', '')
-    for a, b in (('−', '-'), ('·', '*'), ('²', '^2'), ('³', '^3'), ('×', '*'), ('÷', '/')):
+    # 矩阵先按人类写法排成多行，不能把 \begin{pmatrix} 和 & \\ 当正文写出去
+    s = s.replace('\\left', '').replace('\\right', '')
+    s = _MATRIX_ENV.sub(lambda m: '\n' + _matrix_lines(m.group(2)) + '\n', s)
+    s = _ARRAY_ENV.sub(lambda m: '\n' + _matrix_lines(m.group(1)) + '\n', s)
+    # × ÷ 是判断题的批改符号，不能被改写成 * /（否则卷面出现星号和斜杠）
+    for a, b in (('−', '-'), ('·', '*'), ('²', '^2'), ('³', '^3')):
         s = s.replace(a, b)
     s = (s.replace('\\left', '').replace('\\right', '').replace('\\limits', '')
          .replace('\\,', '').replace('\\!', ''))
@@ -491,7 +627,7 @@ def _normalize_math(s):
     s = re.sub(r'\\sqrt\[([^\]]+)\]\{([^{}]*)\}', lambda m: f'({m.group(2)})^(1/{m.group(1)})', s)
     s = re.sub(r'\\sqrt\{([^{}]*)\}', lambda m: f'sqrt({m.group(1)})', s)
     for a, b in (('\\leq', '<='), ('\\le', '<='), ('\\geq', '>='), ('\\ge', '>='),
-                 ('\\neq', '!='), ('\\times', '*'), ('\\cdot', '*'), ('\\div', '/'),
+                 ('\\neq', '!='), ('\\times', '×'), ('\\cdot', '×'), ('\\div', '÷'),
                  ('\\pi', 'π'), ('\\alpha', 'α'), ('\\beta', 'β'), ('\\theta', 'θ'),
                  ('\\infty', '∞'), ('\\to', '->'), ('\\sin', ' sin '), ('\\cos', ' cos '),
                  ('\\tan', ' tan '), ('\\ln', ' ln '), ('\\log', ' log '), ('\\lim', 'lim')):
@@ -501,7 +637,21 @@ def _normalize_math(s):
     # 只去掉单 token 的括号：1/2、(1)/(e)；保留 (1+x^2) 这类分母
     s = re.sub(r'\((\w{1,3})\)/\((\w{1,3})\)', r'\1/\2', s)
     s = re.sub(r'(?<=[a-zA-Z0-9])(sin|cos|tan|ln|log)\b', r' \1', s)
-    return re.sub(r'\s+', ' ', s).strip()
+    # 逐行收空格，保留矩阵的换行（整段压成一行又会变回机器码）
+    lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in s.split('\n')]
+    lines = [ln for ln in lines if ln]
+    # \left( \begin{matrix}…\end{matrix} \right) 会留下单独的括号行，去掉它
+    cleaned = []
+    for i, ln in enumerate(lines):
+        nxt = lines[i + 1] if i + 1 < len(lines) else ''
+        if ln in (')', ']') and cleaned and cleaned[-1].startswith('['):
+            continue
+        if (ln.endswith('(') or ln.endswith('[')) and nxt.startswith('['):
+            ln = ln[:-1].rstrip()
+            if not ln:
+                continue
+        cleaned.append(ln)
+    return '\n'.join(cleaned).strip()
 
 
 def _as_fraction(ans):
@@ -510,58 +660,446 @@ def _as_fraction(ans):
 
 
 def _vision_json(image, task, cfg, rounds=2):
-    """整页一次转写，返回 {"questions":[...]}；失败重试一次。"""
+    """整页一次转写，返回 {"questions":[...]}；失败重试。"""
     url = cfg['base'].rstrip('/') + '/chat/completions'
     prompt = FAST_VISION_PROMPT + ('\n\n用户要求：' + task if task else '')
+    headers = {'Authorization': f"Bearer {cfg['key'] or 'ollama'}",
+               'Content-Type': 'application/json'}
+    data_url = _image_data_url(image)
     for k in range(rounds):
         payload = {
             'model': cfg['model'], 'temperature': 0.0, 'max_tokens': 8000,
+            'reasoning_effort': 'none', **_model_tuning(cfg['model']),
             'messages': [{'role': 'user', 'content': [
                 {'type': 'text', 'text': prompt},
-                {'type': 'image_url', 'image_url': {'url': _image_data_url(image)}},
+                {'type': 'image_url', 'image_url': {'url': data_url}},
             ]}],
         }
-        r = requests.post(url, headers={
-            'Authorization': f"Bearer {cfg['key'] or 'ollama'}",
-            'Content-Type': 'application/json'}, json=payload, timeout=300)
-        if r.status_code >= 400:
-            print(f'[vision] HTTP {r.status_code}: {r.text[:400]}')
-            return None
-        txt = r.json()['choices'][0]['message'].get('content') or ''
+        status, txt = _chat_text(url, headers, payload, timeout=60, tries=2)
+        if status == 0:
+            print(f'[vision] 连接失败（第 {k + 1}/{rounds} 次）：{txt[:200]}')
+            continue
+        if status >= 400:
+            print(f'[vision] 调用失败（第 {k + 1}/{rounds} 次）：{txt[:300]}')
+            continue
         data = _extract_json(txt)
         if data and isinstance(data.get('questions'), list) and data['questions']:
             return data
-        print(f'[fast] 转写 JSON 解析失败，重试 {k + 1}/{rounds}')
+        print(f'[fast] 转写 JSON 解析失败（第 {k + 1}/{rounds} 次）：{txt[:120]}')
     return None
 
 
-def _llm_text(messages, timeout=240, prefer=None):
-    """纯文本模型调用；没配 LLM 时退回视觉模型，支持单 Key 运行。"""
-    if prefer == 'vision':
-        base = os.getenv('VISION_BASE_URL')
-        key = os.getenv('VISION_API_KEY')
-        model = os.getenv('VISION_MODEL')
+# ---------------- 本地 OCR：GLM-OCR（Ollama，Folio-OCR 同款引擎） ----------------
+OCR_PROMPT = (
+    '请只转写图片中清晰可见的文字，并输出 Markdown。'
+    '保留原有换行、列表和表格结构；表格请使用 Markdown 或 HTML 表格。'
+    '不要解释、总结、补全、翻译或编造图片中不存在的内容。'
+    '跳过页眉、页脚和页码；如果没有可识别文字，只输出空字符串。'
+)
+
+
+def _ollama_base():
+    return os.getenv('OLLAMA_BASE', 'http://127.0.0.1:11434').rstrip('/')
+
+
+def _ollama_model():
+    return os.getenv('OLLAMA_MODEL', 'glm-ocr')
+
+
+def _ollama_models():
+    try:
+        r = requests.get(_ollama_base() + '/api/tags', timeout=3)
+        if r.status_code == 200:
+            return [str(m.get('name') or '') for m in (r.json().get('models') or [])]
+    except Exception:
+        pass
+    return []
+
+
+def _ensure_ollama():
+    """Ollama 装了但没启动时，后台拉起本地服务，等它就绪。"""
+    if _ollama_models():
+        return True
+    import shutil
+    exe = shutil.which('ollama')
+    if not exe:
+        return False
+    try:
+        flags = 0
+        if os.name == 'nt':
+            flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+        subprocess.Popen([exe, 'serve'], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, creationflags=flags)
+        print('[local] 已拉起 Ollama 本地服务，等待就绪 …')
+    except Exception as e:
+        print(f'[local] 启动 Ollama 失败：{e}')
+        return False
+    for _ in range(12):
+        time.sleep(1)
+        if _ollama_models():
+            return True
+    return False
+
+
+def _ollama_ready():
+    """返回 (是否有 glm-ocr 模型, 已安装模型列表)。"""
+    names = _ollama_models()
+    want = _ollama_model()
+    hit = any(n == want or n.startswith(want + ':') or want in n for n in names)
+    return hit, names
+
+
+def _glm_ocr(image, prompt, timeout=300):
+    """调用本机 Ollama 的 GLM-OCR 做视觉转写；不可用时返回空字符串。"""
+    try:
+        im = Image.open(image).convert('RGB')
+        w, h = im.size
+        if max(w, h) > 1600:
+            k = 1600 / max(w, h)
+            im = im.resize((int(w * k), int(h * k)), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format='PNG')
+        b64 = base64.b64encode(buf.getvalue()).decode()
+        r = requests.post(_ollama_base() + '/api/chat', json={
+            'model': _ollama_model(),
+            'messages': [{'role': 'user', 'content': prompt, 'images': [b64]}],
+            'stream': False,
+            'options': {'temperature': 0, 'num_ctx': 16384, 'num_predict': 4096},
+        }, timeout=timeout)
+        if r.status_code >= 400:
+            print(f'[local] GLM-OCR 调用失败：HTTP {r.status_code} {r.text[:200]}')
+            return ''
+        msg = (r.json().get('message') or {})
+        return (msg.get('content') or msg.get('thinking') or '').strip()
+    except Exception as e:
+        print(f'[local] GLM-OCR 不可用：{e}')
+        return ''
+
+
+def _local_ocr_json(image, task):
+    """视觉模型失败时，用本机 GLM-OCR 转写，再把文字对回页面坐标。"""
+    _ensure_ollama()
+    ok, names = _ollama_ready()
+    if not ok:
+        print('[local] 未检测到 Ollama/GLM-OCR（已安装：%s）'
+              % ('、'.join(names[:5]) or '无'))
+        return None
+    txt = _glm_ocr(image, OCR_PROMPT)
+    if not txt:
+        return None
+    try:
+        gray = cv2.imdecode(np.fromfile(str(image), dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    except Exception:
+        gray = None
+    questions = _questions_from_glm(txt, gray)
+    # GLM 拆得少时，和 RapidOCR 的结果比一比，谁多信谁（避免退回更差的结果）
+    if len(questions) < 3 and gray is not None:
+        try:
+            rapid = _ocr_questions(gray)
+        except Exception:
+            rapid = []
+        if len(rapid) > len(questions):
+            print(f'[local] GLM 拆出 {len(questions)} 题，RapidOCR 拆出 {len(rapid)} 题，采用后者')
+            questions = rapid
+    if questions:
+        print(f'[local] GLM-OCR 转写完成：{len(questions)} 题')
+        return {'questions': questions}
+    print('[local] GLM-OCR 没拆出题目，改用本地 OCR 兜底')
+    return None
+
+
+def _local_ocr_text(image):
+    ok, _ = _ollama_ready()
+    if not ok:
+        return ''
+    return _glm_ocr(image, OCR_PROMPT)
+
+
+def _sim_text(a, b):
+    """两段文字的字形相似度（0~1），用于把 GLM 转写对回 OCR 行。"""
+    def grams(s):
+        s = re.sub(r'[^0-9a-z\u4e00-\u9fff]', '', str(s or '').lower())
+        return {s[i:i + 2] for i in range(len(s) - 1)}
+    ga, gb = grams(a), grams(b)
+    if not ga or not gb:
+        return 0.0
+    return len(ga & gb) / min(len(ga), len(gb))
+
+
+def _align_order(doc_lines, img_lines):
+    """按阅读顺序做保序对齐，返回 doc 行 -> img 行的下标（对不上为 None）。"""
+    n, m = len(doc_lines), len(img_lines)
+    if not n or not m:
+        return [None] * n
+    NEG = -1e9
+    dp = [[NEG] * (m + 1) for _ in range(n + 1)]
+    bt = [[0] * (m + 1) for _ in range(n + 1)]
+    dp[0][0] = 0.0
+    for i in range(n + 1):
+        row = dp[i]
+        for j in range(m + 1):
+            cur = row[j]
+            if cur == NEG:
+                continue
+            if i < n and j < m:
+                v = cur + _sim_text(doc_lines[i], img_lines[j].get('text') or '')
+                if v > dp[i + 1][j + 1]:
+                    dp[i + 1][j + 1] = v
+                    bt[i + 1][j + 1] = 1
+            if i < n and cur - 0.18 > dp[i + 1][j]:
+                dp[i + 1][j] = cur - 0.18
+                bt[i + 1][j] = 2
+            if j < m and cur - 0.18 > dp[i][j + 1]:
+                dp[i][j + 1] = cur - 0.18
+                bt[i][j + 1] = 3
+    out = [None] * n
+    i, j = n, m
+    while i > 0 or j > 0:
+        step = bt[i][j]
+        if step == 1:
+            out[i - 1] = j - 1
+            i -= 1
+            j -= 1
+        elif step == 2:
+            i -= 1
+        elif step == 3:
+            j -= 1
+        else:
+            break
+    return out
+
+
+_SECTION_WORDS = ('选择题', '填空题', '解答题', '计算题', '证明题', '判断题', '简答题', '求下列')
+
+
+def _section_of(text):
+    """识别“2. 选择题：”“3. 求下列极限：”这类大标题，返回 (节号, 标题)。"""
+    t = re.sub(r'^[#*>\s\-]+', '', (text or '').strip())
+    m = re.match(r'^(\d{1,2})\s*[.、．)）]\s*(.+)$', t)
+    if m:
+        title = m.group(2).strip().rstrip('：:')
+        if any(w in title for w in _SECTION_WORDS) and len(title) <= 24:
+            return int(m.group(1)), title
+    m = re.match(r'^(' + '|'.join(_SECTION_WORDS) + r'[^：:]{0,12})[：:]?\s*$', t)
+    if m:
+        return None, m.group(1)
+    return None, None
+
+
+def _questions_from_glm(text, gray):
+    """把 GLM-OCR 的 Markdown 转写拆成题目，并用 OCR 行框补上 y/x。
+
+    关键点：同一页题号会重新开始（如“2.选择题”又从 (1) 开始），
+    所以按“节号 + 题号”生成唯一 q，绝不能只按题号去重。
+    """
+    # 1) 先按大标题分节，再按题号切块
+    blocks, cur = [], None
+    sec, sec_title = 0, ''
+    for raw in (text or '').splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        s = re.sub(r'^[#*>\s\-]+', '', s).strip()
+        sn, st = _section_of(s)
+        if st is not None:
+            if cur:
+                blocks.append(cur)
+                cur = None
+            sec = sn if sn is not None else sec + 1
+            sec_title = st
+            continue
+        m = re.match(r'^[（(]?\s*(\d{1,2})\s*(?:[.、．)）]\s*|\s+)(.+)$', s)
+        if m:
+            if cur:
+                blocks.append(cur)
+            cur = {'num': int(m.group(1)), 'texts': [m.group(2)], 'opts': [],
+                   'section': sec, 'section_title': sec_title}
+            continue
+        if cur is None:
+            continue
+        opts = re.findall(
+            r'(?<![A-Za-z])[（(]?\s*([A-Ea-e])\s*[)）.、．]\s*([^\s，,；;（(]{0,24})', s)
+        if len(opts) >= 2:
+            cur['opts'].extend(opts)
+            cur['texts'].append(s)
+        elif len(cur['texts']) < 8:
+            cur['texts'].append(s)
+    if cur:
+        blocks.append(cur)
+    if not blocks:
+        return []
+
+    # 2) 生成唯一题号：第一节沿用卷面题号，后面几节用“节号*100+原题号”
+    used_q = set()
+    for b in blocks:
+        b['label'] = ('%d-(%d)' % (b['section'], b['num'])) if b['section'] else '(%d)' % b['num']
+        q = b['num'] if b['section'] == 0 else b['section'] * 100 + b['num']
+        while q in used_q:          # 同一页两个大题都从 (1) 开始时，避免题号撞车
+            q += 100
+        used_q.add(q)
+        b['q'] = q
+        # 同一行里重复抓到的选项按字母去重
+        dedup, seen = [], set()
+        for a, text in b['opts']:
+            key = str(a).upper()
+            if key in seen:
+                continue
+            seen.add(key)
+            dedup.append((a, text))
+        b['opts'] = dedup
+
+    # 3) 合并原图/增强图的 OCR 行，识别节标题与题号锚点
+    img_lines = []
+    if gray is not None:
+        for g in (gray, _enhance_gray(gray)):
+            for ln in (_ocr_lines(g) or []):
+                if any(abs(ln['y'] - o['y']) < 0.004 and
+                       _sim_text(ln.get('text'), o.get('text')) > 0.6 for o in img_lines):
+                    continue
+                img_lines.append(ln)
+    img_lines.sort(key=lambda ln: ln['y'])
+    anchors, sec_start = [], {0: 0.0}
+    osec = 0
+    for ln in img_lines:
+        t = ln.get('text') or ''
+        # 选项行里的“(B) (6)”不能当题号锚点
+        if re.match(r'^\s*[（(]\s*[A-Ea-eＡ-Ｅ]\s*[)）]', t):
+            continue
+        sn, st = _section_of(t)
+        if st is not None:
+            osec = sn if sn is not None else osec + 1
+            sec_start.setdefault(osec, float(ln['y']))
+            continue
+        qn, _after, _before = _split_qnum(t, None)
+        if qn is not None and 1 <= qn <= 80:
+            anchors.append({'section': osec, 'num': qn, 'y': float(ln['y']),
+                            'x0': float(ln['x0']), 'x1': float(ln['x1'])})
+
+    def _anchor_for(sec_no, num, after_y):
+        cand = [a for a in anchors if a['section'] == sec_no and a['num'] == num
+                and a['y'] >= after_y - 0.02]
+        return cand[0] if cand else None
+
+    # 4) 逐题定位
+    out, last_y, sec_total, sec_seen = [], {}, {}, {}
+    for b in blocks:
+        sec_total[b['section']] = sec_total.get(b['section'], 0) + 1
+    for b in blocks:
+        stem = ' '.join(b['texts'])[:500]
+        sec_no = b['section']
+        idx = sec_seen.get(sec_no, 0)
+        sec_seen[sec_no] = idx + 1
+        ly = last_y.get(sec_no, -1.0)
+        a = _anchor_for(sec_no, b['num'], ly)
+        if a is not None:
+            y, x0, x1 = a['y'], a['x0'], a['x1']
+        else:
+            if idx == 0:
+                y = sec_start.get(sec_no, 0.05) + 0.05
+            elif '求下列' in (b.get('section_title') or '') or '计算' in (b.get('section_title') or ''):
+                # 同一行并排的小题：y 跟本节第一题，x 按顺序均匀分开
+                y = last_y.get(sec_no, sec_start.get(sec_no, 0.85) + 0.03)
+            else:
+                y = ly + 0.04 if ly >= 0 else sec_start.get(sec_no, 0.05) + 0.05
+            x0, x1 = 0.12, 0.88
+        y = max(0.02, min(0.97, y))
+        last_y[sec_no] = y
+        title = b.get('section_title') or ''
+        if len(b['opts']) >= 2 or '选择题' in title:
+            typ = 'choice'
+        elif any(w in title for w in ('求下列', '计算', '解答', '证明')):
+            typ = 'work'
+        else:
+            typ = 'fill'
+        if typ == 'work':
+            total = sec_total.get(sec_no, 1)
+            if total > 1:
+                w = min(0.26, 0.84 / total)
+                x = 0.12 + idx * (0.84 / total)
+            else:
+                w, x = 0.78, 0.12
+            area = {'x': round(x, 4), 'y': round(y, 4), 'w': round(w, 4), 'h': 0.07}
+        else:
+            area = {'x': round(x0, 4), 'y': round(y, 4),
+                    'w': round(max(0.1, x1 - x0), 4), 'h': 0.04}
+        out.append({
+            'q': b['q'], 'label': b['label'], 'type': typ, 'stem': stem,
+            'options': b['opts'][:8], 'y': round(y, 4), 'area': area,
+            'anchor_found': a is not None, 'section': sec_no
+        })
+    return out
+
+
+# 本次进程里已经验证可用的完整配置 (base, key, model)。
+# 只缓存整套配置，绝不像以前那样只改 Key、把 A 家的 Key 拼到 B 家的地址上。
+_LLM_OK = {'llm': None, 'vision': None}
+
+
+def _llm_candidates(kind):
+    """按“整套配置”给候选，解题绝不借用识图模型的 base/model。"""
+    if kind == 'vision':
+        env = (os.getenv('VISION_BASE_URL', ''), os.getenv('VISION_API_KEY', ''),
+               os.getenv('VISION_MODEL', ''))
     else:
-        base = os.getenv('LLM_BASE_URL') or os.getenv('VISION_BASE_URL')
-        key = os.getenv('LLM_API_KEY') or os.getenv('VISION_API_KEY')
-        model = os.getenv('LLM_MODEL') or os.getenv('VISION_MODEL')
-    models = [model]
-    # 个别账号还没开放 v4.1 别名时，退回 deepseek-chat，避免整页拿不到答案
-    if model and 'v4.1' in model.lower():
-        models.append('deepseek-chat')
+        env = (os.getenv('LLM_BASE_URL', ''), os.getenv('LLM_API_KEY', ''),
+               os.getenv('LLM_MODEL', ''))
+    fb = _env_file_cfg(kind)
+    file_cfg = (fb['base'], fb['key'], fb['model'])
+    out = []
+    if all(env):
+        out.append(env)
+    if all(file_cfg) and file_cfg != env:
+        out.append(file_cfg)
+    return out
+
+
+def _llm_text(messages, timeout=240, prefer=None):
+    """纯文本模型调用。base / key / model 必须来自同一套配置，不跨平台混用。"""
+    kind = 'vision' if prefer == 'vision' else 'llm'
+    candidates = [_LLM_OK[kind]] if _LLM_OK[kind] else _llm_candidates(kind)
+    if not candidates:
+        need = 'VISION_' if kind == 'vision' else 'LLM_'
+        raise RuntimeError(
+            f'解题模型未配置：请在设置里填写 API Key，'
+            f'或在 engine/.env 写入 {need}BASE_URL / {need}API_KEY / {need}MODEL')
     last_err = ''
-    for m in models:
-        r = requests.post(base.rstrip('/') + '/chat/completions',
-                          headers={'Authorization': f'Bearer {key}',
-                                   'Content-Type': 'application/json'},
-                          json={'model': m, 'messages': messages, 'temperature': 0.0},
-                          timeout=timeout)
-        if r.status_code < 400:
-            if m != model:
-                print(f'[llm] {model} 不可用，已回退到 {m}')
-            return r.json()['choices'][0]['message'].get('content') or ''
-        last_err = f'HTTP {r.status_code}: {r.text[:300]}'
-        print(f'[llm] 模型 {m} 调用失败：{last_err}')
+    for ci, (b, k, m0) in enumerate(candidates):
+        models = [m0]
+        # 解题默认 deepseek-chat；如果账号不认这个模型名，再回退 deepseek-flash
+        if m0 and 'deepseek' in m0.lower() and m0 != 'deepseek-flash':
+            models.append('deepseek-flash')
+        headers = {'Authorization': f'Bearer {k}', 'Content-Type': 'application/json'}
+        auth_fail = False
+        for m in models:
+            body = {'model': m, 'messages': messages,
+                    'temperature': 0.0, **_model_tuning(m)}
+            status, txt = _chat_text(b.rstrip('/') + '/chat/completions', headers,
+                                     body, timeout=timeout)
+            if status == 400 and 'temperature' in txt and 'is allowed' in txt:
+                # 接口只认某个固定温度时，按它返回的值重试一次
+                m2 = re.search(r'only\s+([0-9.]+)\s+is allowed', txt)
+                if m2:
+                    body['temperature'] = float(m2.group(1))
+                    print(f'[llm] {m} 只接受 temperature={body["temperature"]}，已重试')
+                    status, txt = _chat_text(b.rstrip('/') + '/chat/completions',
+                                             headers, body, timeout=timeout)
+            if status < 400:
+                if m != m0:
+                    print(f'[llm] {m0} 不可用，已回退到 {m}')
+                # 整套记住，后续解题/裁决直接复用，不再混用别的平台的地址或模型
+                _LLM_OK[kind] = (b, k, m)
+                return txt
+            last_err = txt if status == 0 else f'HTTP {status}: {txt[:300]}'
+            print(f'[llm] 模型 {m} 调用失败：{last_err}')
+            if status in (401, 403):
+                auth_fail = True
+                break
+        if auth_fail and ci + 1 < len(candidates):
+            print('[llm] 当前 Key 鉴权失败，改用 engine/.env 里的整套备用配置重试 …')
+            continue
+        if auth_fail:
+            raise RuntimeError('解题模型鉴权失败（HTTP 401/403）：请到设置里更新 Key，'
+                               '或修改 engine/.env 里的 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL')
     raise RuntimeError('解题模型调用失败：' + last_err)
 
 
@@ -713,7 +1251,7 @@ def _build_commands(questions, solutions, choice_rows=None, fill_rows=None):
             ans = _normalize_math(s.get('answer', ''))
             ans = re.sub(r'\balpha\b', 'α', ans)
             ans = re.sub(r'\bbeta\b', 'β', ans)
-            ans = ans.replace('>=', '≥').replace('<=', '≤')
+            ans = ans.replace('>=', '≥').replace('<=', '≤').replace('\n', ' ')
             if not ans:
                 continue
             frac = _as_fraction(ans)
@@ -736,17 +1274,30 @@ def _render(image, workspace, commands, out_png, calib, no_align=False, rectify_
         argv.append('--no-align')
     if rectify_off:
         argv += ['--rectify', 'off']
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=240,
+    r = subprocess.run(argv, capture_output=True, text=True,
+                       encoding='utf-8', errors='replace', timeout=240,
                        cwd=str(workspace))
-    return r, _extract_json(r.stdout)
+    return r, _extract_json(r.stdout or '')
+
+
+def _by_question(questions, records):
+    ids = [str(q['q']) for q in questions]
+    by_id = {str(r['q']): r for r in records if isinstance(r, dict) and r.get('q') is not None}
+    if len(set(ids)) != len(ids) or len(by_id) != len(records) or set(by_id) != set(ids):
+        raise ValueError('题号缺失、重复或与请求不匹配，停止作答')
+    return [by_id[k] for k in ids]
 
 
 def _solve(questions, alt=False):
+    payload = [{k: q[k] for k in ('q', 'type', 'stem', 'options') if k in q} for q in questions]
     txt = _llm_text([
         {'role': 'system', 'content': FAST_ALT_PROMPT if alt else FAST_SOLVE_PROMPT},
-        {'role': 'user', 'content': json.dumps({'questions': questions}, ensure_ascii=False)},
+        {'role': 'user', 'content': json.dumps({'questions': payload}, ensure_ascii=False)},
     ])
-    return (_extract_json(txt) or {}).get('solutions') or []
+    data = _extract_json(txt) or {}
+    if not (data.get('solutions') or []):
+        raise ValueError(f'解题模型没有返回答案：{txt[:120]}')
+    return _by_question(questions, data.get('solutions') or [])
 
 
 def _answer_key(s):
@@ -773,8 +1324,7 @@ def _reconcile(questions, first, second):
         {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)},
     ])
     adj = (_extract_json(txt) or {}).get('solutions') or []
-    if len(adj) != len(diff):
-        return first
+    adj = _by_question([questions[i] for i in diff], adj)
     out = list(first)
     for k, i in enumerate(diff):
         out[i] = adj[k]
@@ -810,8 +1360,7 @@ def _ensure_work(questions, solutions):
         {'role': 'user', 'content': json.dumps({'questions': payload}, ensure_ascii=False)},
     ])
     got = (_extract_json(txt) or {}).get('solutions') or []
-    if len(got) != len(need):
-        return solutions
+    got = _by_question(payload, got)
     out = list(solutions)
     for k, i in enumerate(need):
         out[i] = got[k]
@@ -835,26 +1384,34 @@ def _audit_bounds(questions, solutions):
              '只输出 JSON：{"answer":"..."}'},
             {'role': 'user', 'content': json.dumps(
                 {'stem': q.get('stem'), 'candidate': ans}, ensure_ascii=False)},
-        ], prefer='vision')
+        ])
         fixed = (_extract_json(txt) or {}).get('answer')
         if fixed:
             out[i] = {**s, 'answer': fixed}
     return out
 
 
-def run_fast(image, task, workspace, retries=2, trace='more'):
+def run_fast(image, task, workspace, retries=2, trace='more', ocr='auto', profile=None):
     """受控流程：一次转写 -> 一次解题 -> 固定 commands -> 落笔 -> 只修失败题。"""
     if not image:
         print('缺少 --image')
         return 2
+    ocr = ocr if ocr in ('auto', 'local', 'remote') else 'auto'
     vision = _vision_cfg()
-    if not (vision.get('base') and vision.get('model')):
+    if ocr == 'remote' and not (vision.get('base') and vision.get('model') and vision.get('key')):
         print('缺少视觉模型配置 VISION_BASE_URL / VISION_MODEL / VISION_API_KEY')
         return 2
+    if ocr != 'local' and not (vision.get('base') and vision.get('model') and vision.get('key')):
+        print('[fast] 视觉模型未配置，改用本地 GLM-OCR')
     ws = Path(workspace).resolve()
     ws.mkdir(parents=True, exist_ok=True)
     print('[fast] 1/4 整页转写')
-    data = _vision_json(image, task, vision)
+    data = None
+    if ocr != 'local' and vision.get('key'):
+        data = _vision_json(image, task, vision)
+    if not data and ocr != 'remote':
+        print('[fast] 在线视觉不可用，改用本地 GLM-OCR')
+        data = _local_ocr_json(image, task)
     if not data:
         print('[fast] 转写失败，未生成作答')
         return 1
@@ -868,6 +1425,11 @@ def run_fast(image, task, workspace, retries=2, trace='more'):
             print('[fast] 作答要求筛完没有题目，请检查要求')
             return 1
     print(f'[fast] 识别到 {len(questions)} 题：' + ', '.join(str(q.get('q')) for q in questions))
+    # 注意事项/考生须知不是题：先剔除，保证 items 与 solutions 一一对齐
+    n_all = len(questions)
+    questions = [q for q in questions if not _is_instruction(q.get('stem'))]
+    if len(questions) < n_all:
+        print(f'[fast] 剔除 {n_all - len(questions)} 段考生须知/注意事项')
 
     print('[fast] 1.5/4 扫描版面（括号行 / 横线）')
     ch_rows, fl_rows = _scan_layout(image)
@@ -894,10 +1456,21 @@ def run_fast(image, task, workspace, retries=2, trace='more'):
         except Exception as e:
             print(f'[fast] OCR 失败，跳过：{e}')
     items = _plan_items(questions, ch_rows, fl_rows, gray, ocr_lines)
-    commands = _commands_from_plan(items, solutions, gray)
+    profile = dict(profile or {})
+    commands = _commands_from_plan(items, solutions, gray, profile=profile, lines=ocr_lines)
+    if profile:
+        commands['profile'] = profile
+        commands['fix_rate'] = max(0.0, min(1.0, float(profile.get('correction') or 0) / 100.0))
+        commands['fix_style'] = profile.get('fix_styles') or profile.get('fix_style') or 'mix'
+        if profile.get('fix_count') is not None:
+            commands['fix_count'] = max(0, int(profile['fix_count']))
     if commands['items'] and gray is not None:
         try:
-            tr = _auto_traces(gray, items, solutions, trace)
+            tc = profile.get('trace_count')
+            tr = _auto_traces(gray, items, solutions, trace,
+                              max_n=int(tc) if tc is not None else None)
+            if tc is not None:
+                tr = tr[:max(0, int(tc))]
             if tr:
                 commands['traces'] = tr
                 print(f'[fast] 做题痕迹 {len(tr)} 条（{trace}）')
@@ -948,10 +1521,24 @@ def _normalize_types(questions):
         opts = q.get('options') or []
         typ = (q.get('type') or '').lower()
         stem = q.get('stem') or ''
+        # 选项有时被 GLM 拼进题干；题干里出现 2 个以上“(A)”就不算没选项
+        stem_opts = re.findall(r'[（(]\s*([A-EＡ-Ｅ])\s*[)）]\s*([^（(]{0,40})', stem)
+        if len(opts) < 2 and len(stem_opts) >= 2:
+            q['options'] = stem_opts[:8]
+            opts = q['options']
+        # 英语完形/选词填空：有选项但答案写在句中的横线上，按填空处理
+        if typ == 'choice' and re.search(r'_{2,}', stem) \
+                and not re.search(r'[（(]\s*[)）]', stem):
+            q['type'] = 'fill'
+            continue
         if typ == 'choice' and len(opts) < 2:
             q['type'] = 'work' if re.search(r'证明|求证|推导|推出|说明理由', stem) else 'fill'
+        elif typ in ('fill', 'fraction') and len(opts) >= 2 \
+                and re.search(r'[（(]\s*[)）]', stem):
+            # 有 (A)(B)(C)(D) 选项、题干又留了空括号，本质就是选择题（模型常误判成填空）
+            q['type'] = 'choice'
         elif typ in ('fill', 'fraction') \
-                and not re.search(r'_{2,}|[（(]\s*[）)]', stem) \
+                and not re.search(r'_{2,}|[（(]\s*[)）)]', stem) \
                 and re.search(r'lim|求下列|计算|证明|解方程|试求', stem):
             # “(1) lim …”这种没有横线的小题是解答题，不是填空
             q['type'] = 'work'
@@ -1064,6 +1651,10 @@ def _ocr_lines(gray):
     try:
         if _OCR_ENGINE is None:
             _OCR_ENGINE = RapidOCR()
+        # 手机拍的小图直接送 OCR 几乎读不出字：先放大再识别，坐标仍然归一化
+        if max(gray.shape[:2]) < 1100:
+            k = 2.5 if max(gray.shape[:2]) < 800 else 1.6
+            gray = cv2.resize(gray, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
         bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
         res, _ = _OCR_ENGINE(bgr)
     except Exception:
@@ -1093,7 +1684,9 @@ def _ocr_lines(gray):
             lines.append({'y': it['y'], 'x0': it['x0'], 'x1': it['x1'],
                           'h': it['h'], 'text': it['text'], 'items': [it]})
     for ln in lines:
+        # 检测框顺序不一定是左到右，按 x 重排后再拼文字，否则选项会变成 D C B A
         ln['items'].sort(key=lambda t: t['x0'])
+        ln['text'] = ' '.join(x['text'] for x in ln['items'])
     return lines
 
 
@@ -1255,9 +1848,9 @@ def _trim_traces(traces, level):
     return [t for i, t in enumerate(traces) if i in keep]
 
 
-def _auto_traces(gray, items, solutions, level='more'):
+def _auto_traces(gray, items, solutions, level='more', max_n=None):
     """按题目内容自动生成做题痕迹：圈关键词/正确选项、划条件、题号打勾、划掉错项。"""
-    if gray is None or level == 'none':
+    if gray is None or level == 'none' or max_n == 0:
         return []
     lines = _ocr_lines(_enhance_gray(gray))
     if not lines:
@@ -1269,6 +1862,8 @@ def _auto_traces(gray, items, solutions, level='more'):
     work_total = sum(1 for x in items if (x.get('type') or '').lower() == 'work')
     work_idx = 0
     for i, it in enumerate(items):
+        if max_n is not None and len(out) >= max_n:
+            break
         if it.get('skip') or it.get('no_trace'):
             continue
         typ = (it.get('type') or 'fill').lower()
@@ -1374,8 +1969,51 @@ def _auto_traces(gray, items, solutions, level='more'):
     return _trim_traces(dedup, level)
 
 
+def _split_qnum(text, expected=None):
+    """从一行 OCR 文本里找题号，返回 (题号, 题号后的文字, 题号前的文字)。
+
+    题号不一定在行首：英语完形/选择题常见 “… 3 The floor …” 这种行中题号。
+    同一行有多个数字时，优先取“上一题 + 1”，避免误把年份、页码当题号。
+    """
+    t = (text or '').strip()
+    m = _QNUM_RE.match(t)
+    if m:
+        return int(m.group(1) or m.group(2)), t[m.end():].strip(), ''
+    pat = re.compile(r'(?<![A-Za-z\d.])(\d{1,2})(?:[.．、)）]|\s+(?=[A-Za-z“"（(])'
+                     r'|(?=[A-Za-z]))')
+    cands = []
+    for m in pat.finditer(t):
+        qn = int(m.group(1))
+        if 1 <= qn <= 80:
+            cands.append((qn, m))
+    if not cands:
+        return None, t, ''
+    pick = None
+    if expected is not None:
+        for qn, m in cands:
+            if qn == expected:
+                pick = (qn, m)
+                break
+    if pick is None:
+        pick = cands[0]
+    qn, m = pick
+    return qn, t[m.end():].strip(), t[:m.start()].strip()
+
+
 def _ocr_questions(gray):
-    """没有视觉模型时，用本地 OCR 把卷面拆成题目（题号 / 题干 / 选项 / 类型）。"""
+    """没有视觉模型时，用本地 OCR 把卷面拆成题目（原图/增强图各跑一遍取多的）。"""
+    best = []
+    for g in (gray, _enhance_gray(gray)):
+        try:
+            qs = _ocr_questions_once(g)
+        except Exception:
+            qs = []
+        if len(qs) > len(best):
+            best = qs
+    return best
+
+
+def _ocr_questions_once(gray):
     lines = _ocr_lines(gray)
     if not lines:
         return []
@@ -1386,12 +2024,12 @@ def _ocr_questions(gray):
         text = (ln.get('text') or '').strip()
         if not text:
             continue
-        m = _Q_START.match(text)
-        qn = int(m.group(1)) if m else None
-        if qn is not None and 1 <= qn <= 80:
+        expected = (cur['q'] + 1) if cur else None
+        qn, after, _before = _split_qnum(text, expected)
+        if qn is not None:
             if cur:
                 blocks.append(cur)
-            cur = {'q': qn, 'texts': [text], 'y': ln['y'],
+            cur = {'q': qn, 'texts': [after or text], 'y': ln['y'],
                    'x0': ln['x0'], 'x1': ln['x1']}
         elif cur is not None:
             # 只收同一题范围内的后续行，避免把下一段页脚算进来
@@ -1410,7 +2048,11 @@ def _ocr_questions(gray):
             continue
         seen.add(b['q'])
         joined = ' '.join(b['texts'])[:500]
-        has_opt = bool(re.search(r'[（(]\s*[A-DＡ-Ｄ]\s*[)）]', joined))
+        # 选项：中英两种写法——“（A）…” / “a. ….”
+        opt_pairs = re.findall(
+            r'(?<![A-Za-z])[（(]?\s*([A-EＡ-Ｅa-e])\s*[)）.、．]\s*([^\s，,；;（(]{0,24})',
+            joined)
+        has_opt = len(opt_pairs) >= 2
         has_blank = bool(re.search(r'_{2,}|[（(]\s*[)）]', joined))
         if has_opt:
             typ = 'choice'
@@ -1420,7 +2062,7 @@ def _ocr_questions(gray):
             typ = 'fill'
         out.append({
             'q': b['q'], 'type': typ, 'stem': joined,
-            'options': re.findall(r'[（(]\s*([A-DＡ-Ｄ])\s*[)）]\s*([^\s（(]{0,20})', joined),
+            'options': opt_pairs[:8],
             'y': round(b['y'], 4),
             'area': {'x': round(b['x0'], 4), 'y': round(b['y'], 4),
                      'w': round(max(0.1, b['x1'] - b['x0']), 4), 'h': 0.05}
@@ -1438,6 +2080,10 @@ def _doc_font_path():
 
 def _enhance_gray(gray):
     """去阴影、提白、增强：只用于 OCR，坐标与 scan.png 完全一致。"""
+    if gray is not None and max(gray.shape[:2]) < 1100:
+        # 手机小图先插值放大再增强，否则 OCR 会把整页读丢
+        k = 2.5 if max(gray.shape[:2]) < 800 else 1.6
+        gray = cv2.resize(gray, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
     bg = cv2.GaussianBlur(gray, (0, 0), 25)
     norm = cv2.divide(gray, bg, scale=255)
     doc = cv2.convertScaleAbs(norm, alpha=1.28, beta=-42)
@@ -1455,14 +2101,22 @@ def _make_document(gray, lines, items, out):
 
 
 _QNUM_RE = re.compile(r'^\s*(?:[（(]\s*(\d{1,2})\s*[)）]|(\d{1,2})\s*[.、．])')
+# 题号被 OCR 并进前面的公式里（如 "a + cosbx 1.已知lim…"）时，允许在行首附近找
+_QNUM_ANY = re.compile(r'(?<![\d.])([1-9]\d?)\s*[.、．](?![\d])')
 _OPT_RE = re.compile(r'\s*[（(]\s*[A-Ea-e]\s*[)）]')
 
 
 def _qnum(text):
-    m = _QNUM_RE.match(text or '')
-    if not m:
-        return None
-    return int(m.group(1) or m.group(2))
+    t = text or ''
+    m = _QNUM_RE.match(t)
+    if m:
+        return int(m.group(1) or m.group(2))
+    lim = max(6, int(len(t) * 0.45))
+    for m in _QNUM_ANY.finditer(t):
+        if m.start() > lim:
+            break
+        return int(m.group(1))
+    return None
 
 
 def _qnum_line(lines, qn, y):
@@ -1664,8 +2318,8 @@ def _answer_slots(gray):
     raw = []
     y = 0.05
     while y <= 0.95:
-        for p in align._choice_pairs(gray, float(y), 0.012, 0.02):
-            if p['h'] * H < 15:
+        for p in align._choice_pairs(gray, float(y), 0.018, 0.02):
+            if p['h'] * H < 12:
                 continue
             if not (0.030 <= p['x1'] - p['x0'] <= 0.095):
                 continue
@@ -1693,6 +2347,89 @@ def _answer_slots(gray):
     return uniq
 
 
+def _is_answer_underline(gray, u):
+    """答题横线：够长、在正文右侧、上方是空白。
+
+    公式里的分数线/根号线上方一定压着分子，据此排除；
+    答题横线上方只有空白（前面最多一个“=”），宽度也明显更长。
+    """
+    w = float(u['x1']) - float(u['x0'])
+    if w < 0.035 or float(u['x0']) < 0.10 or float(u['x1']) > 0.95:
+        return False
+    if gray is None:
+        return True
+    H, W = gray.shape
+    # 只量横线中右段的上方空白：横线紧跟的前一个字（如“是”“=”）的笔画会
+    # 落在左端，按整条线取样会把真正的答题横线误判成分数线。
+    xa = int((float(u['x0']) + 0.18 * w) * W)
+    xb = int((float(u['x1']) - 0.06 * w) * W)
+    ya = int(max(0.0, float(u['cy']) - 0.011) * H)
+    yb = int(max(0.0, float(u['cy']) - 0.004) * H)
+    if xb - xa < 4 or yb - ya < 2:
+        return True
+    return float((gray[ya:yb, xa:xb] < 120).mean()) < 0.02
+
+
+def _extend_under(gray, u, max_ext=0.03):
+    """形态学横线常被拍歪断开；沿同一行把碎片向两侧补到真正的线端点。"""
+    if gray is None:
+        return dict(u)
+    H, W = gray.shape
+    cy = int(round(float(u['cy']) * H))
+    xa = int(round(float(u['x0']) * W))
+    xb = int(round(float(u['x1']) * W))
+    band = gray[max(0, cy - 4):min(H, cy + 5), :]
+    dark = band < 135
+    lim = int(max_ext * W)
+    left, right = xa, xb
+    while left > 1 and xa - left < lim and dark[:, left - 1].any():
+        left -= 1
+    while right < W - 2 and right - xb < lim and dark[:, right + 1].any():
+        right += 1
+    return {'x0': left / W, 'x1': right / W, 'cy': float(u['cy'])}
+
+
+def _fill_pool(gray, y_hints):
+    """在一题附近扫出所有横线，碎片先补全再合并成整条线。"""
+    if gray is None:
+        return []
+    cand = {}
+    for yh in y_hints:
+        y = max(0.02, yh - 0.07)
+        top = min(0.96, yh + 0.07)
+        while y <= top + 1e-6:
+            try:
+                us = align._morph_underlines(gray, y, 0.022, max_w=0.30, kern=10)
+            except Exception:
+                break
+            for u in us:
+                key = (round(u['x0'], 2), round(u['x1'], 2), round(u['cy'], 3))
+                cand[key] = u
+            y += 0.006
+    raw = [_extend_under(gray, u) for u in cand.values()]
+    raw.sort(key=lambda u: (u['cy'], u['x0']))
+    rows = []
+    for u in raw:
+        if rows and abs(u['cy'] - rows[-1][0]['cy']) <= 0.008:
+            rows[-1].append(u)
+        else:
+            rows.append([u])
+    line = []
+    for row in rows:
+        row.sort(key=lambda u: u['x0'])
+        for u in row:
+            if line and abs(u['cy'] - line[-1]['cy']) <= 0.008 \
+                    and u['x0'] - line[-1]['x1'] <= 0.020:
+                line[-1]['x0'] = min(line[-1]['x0'], u['x0'])
+                line[-1]['x1'] = max(line[-1]['x1'], u['x1'])
+            else:
+                line.append(dict(u))
+    # 分数线/根号线只有字宽，短于 0.04 的不可能是填空横线
+    return [u for u in line
+            if u['x1'] - u['x0'] >= 0.040 and u['x0'] >= 0.15 and u['x1'] <= 0.96]
+
+
+
 def _choice_stem_y(q, lines, yh):
     """找这道选择题题干行：模型给的 y 只是粗先验，题号行才靠得住。"""
     try:
@@ -1708,6 +2445,69 @@ def _choice_stem_y(q, lines, yh):
     if cand:
         return float(min(cand, key=lambda l: abs(float(l['y']) - yh))['y'])
     return yh
+
+
+def _stem_bracket_box(gray, lines, qn, y):
+    """在 OCR 题干区域内找实际成对的空括号；题干折行时认最后一行。"""
+    if gray is None or not lines:
+        return None
+    ln = _qnum_line(lines, qn, y) if qn is not None else None
+    if ln is None:
+        # 判断题题号可能被模型续写成 103/104/105，按 y 找题干行
+        ln = _question_line(lines, y, None)
+    if ln is None:
+        return None
+    start_y = float(ln['y'])
+    region = [ln]
+    for other in lines:
+        oy = float(other['y'])
+        if oy <= start_y + 0.004:
+            continue
+        if oy > start_y + 0.060:
+            break
+        text = other.get('text') or ''
+        if _qnum(text) is not None or _OPT_RE.search(text):
+            break
+        region.append(other)
+    # 只认“真的有空括号（或行尾秃着”）”“（”）的行，避免把 f(x) 当答题括号
+    slots = [r for r in region
+             if re.search(r'[（(]\s*[)）]', r.get('text') or '')
+             or (r.get('text') or '').rstrip().endswith(('（', '('))]
+    if not slots:
+        return None
+    best = None
+    for r in slots:
+        lo = float(r['x0']) - 0.01
+        hi = float(r['x1']) + 0.16
+        for p in align._choice_pairs(gray, float(r['y']), 0.020, 0.02):
+            w = p['x1'] - p['x0']
+            if not (0.028 <= w <= 0.105):
+                continue
+            if p['x0'] < lo or p['x1'] > hi:
+                continue
+            # 答案括号在题干最后一行：先看行靠后，再取该行最靠右、离行最近的
+            key = (float(r['y']), p['x0'], -abs(p['cy'] - float(r['y'])))
+            if best is None or key > best[0]:
+                best = (key, p)
+    if best:
+        p = best[1]
+        return [round(p['x0'] - 0.004, 4), round(p['cy'] - 0.014, 4),
+                round(p['x1'] + 0.004, 4), round(p['cy'] + 0.014, 4)]
+    return None
+
+
+def _line_leading(gray, p):
+    """括号前面同一行几乎没有墨迹：说明它单独起了一行，是答题括号。"""
+    if gray is None:
+        return False
+    H, W = gray.shape
+    ya = int(max(0, (p['cy'] - 0.010) * H))
+    yb = int(min(H, (p['cy'] + 0.010) * H))
+    xa = int(0.12 * W)
+    xb = int(max(xa + 1, (p['x0'] - 0.012) * W))
+    if yb - ya < 4 or xb - xa < 8:
+        return True
+    return float((gray[ya:yb, xa:xb] < 120).mean()) < 0.01
 
 
 def _assign_choice_slots(ch_q, pairs, lines=None):
@@ -1800,105 +2600,225 @@ def _extend_fill_box(gray, box, text):
     return [x0, y0, round(stop, 4), y1]
 
 
-def _plan_items(questions, ch_rows, fl_rows, gray=None, ocr_lines=None):
-    """把转写结果 + 版面检测合成“作答位置计划”，供第一轮确认。
+def _area_box(q, y_hint):
+    """把模型给的 area 转成 box；没有可用 area 时返回 None。"""
+    area = q.get('area') or {}
+    aw, ah = _num(area.get('w'), 0), _num(area.get('h'), 0)
+    if aw <= 0.02 or ah <= 0.008:
+        return None
+    ax = _num(area.get('x'), 0.5)
+    ay = _num(area.get('y'), y_hint)
+    return [round(ax, 4), round(ay, 4),
+            round(min(0.99, ax + aw), 4), round(min(0.99, ay + ah), 4)]
 
-    位置不依赖模型目测的 y：选择题找“行尾空白括号”，填空题找“答题横线”，
-    再按题目顺序单调配对；题干没有空档才退回“题号行下方写答案”。
-    """
-    ch_q = [q for q in questions if (q.get('type') or '').lower() == 'choice']
-    fl_q = [q for q in questions if (q.get('type') or '').lower() in ('fill', 'fraction')]
-    ch_slots, fl_slots = {}, {}
-    if gray is not None:
-        try:
-            ch_slots = _assign_choice_slots(ch_q, _answer_slots(gray), ocr_lines)
-        except Exception as e:
-            print(f'[plan] 括号定位失败：{e}')
-        try:
-            unds = [c for c in (fl_rows or []) if c['cy'] <= 0.95]
-            fl_slots = _assign_fill_slots(fl_q, unds)
-        except Exception as e:
-            print(f'[plan] 横线定位失败：{e}')
+
+def _clip_box(kind, box, y_hint=None):
+    """模型给的 area 常常是整行题干；按题型收窄到真正能落笔的位置。"""
+    if not box or len(box) != 4:
+        return box
+    w = float(box[2]) - float(box[0])
+    if kind == 'choice' and w > 0.12:
+        # 选择题的括号通常在题干行尾
+        return [round(float(box[2]) - 0.05, 4), box[1],
+                round(float(box[2]), 4), box[3]]
+    if kind == 'fill' and w > 0.22:
+        cx = (float(box[0]) + float(box[2])) / 2
+        return [round(cx - 0.06, 4), box[1], round(cx + 0.06, 4), box[3]]
+    return box
+
+
+def _plan_items(questions, ch_rows, fl_rows, gray=None, ocr_lines=None, pending=None):
+    """只用本题行附近检测到的印刷槽位；work 保留原有区域规划。"""
+    pairs = list(ch_rows or [])
+    if gray is not None and any(q.get('type') == 'choice' for q in questions):
+        pairs.extend(_answer_slots(gray))
+    unds = [u for u in (fl_rows or []) if u['cy'] <= 0.95 and _is_answer_underline(gray, u)]
+    pending = [] if pending is None else pending
+    # Missing printed numbers: accept an unanchored fill run only if its entire
+    # sequence of measured row counts matches between the surrounding anchors.
+    recovered = {}
+    i = 0
+    while i < len(questions):
+        start = i
+        while (i < len(questions) and questions[i].get('anchor_found') is False
+               and questions[i]['type'] in ('fill', 'fraction')
+               and questions[i].get('section') == questions[start].get('section')):
+            i += 1
+        if start == i:
+            i += 1
+            continue
+        run = questions[start:i]
+        lo = max(run[0]['y'] - .055, questions[start-1]['y'] + .012 if start else 0)
+        hi = min(run[-1]['y'] + .055, questions[i]['y'] - .003 if i < len(questions) else 1)
+        groups = []
+        for u in sorted(_fill_pool(gray, [q['y'] for q in run]), key=lambda u: u['cy']):
+            if not lo < u['cy'] < hi or not _is_answer_underline(gray, u):
+                continue
+            if not groups or u['cy'] - groups[-1][0]['cy'] > .010:
+                groups.append([])
+            groups[-1].append(u)
+        if [len(g) for g in groups] == [_blank_count(q['stem']) for q in run]:
+            recovered.update((id(q), g) for q, g in zip(run, groups))
+    used = []
     items = []
     for q in questions:
+        if _is_instruction(q.get('stem')):
+            continue
         typ = (q.get('type') or 'fill').lower()
         y_hint = _num(q.get('y'), 0.5)
-        x_hint = _num(q.get('x'), None) if q.get('x') is not None else None
         try:
             qn = int(str(q.get('q')).strip())
         except (TypeError, ValueError):
             qn = None
+        def defer(reason):
+            pending.append({'q': q.get('q'), 'label': q.get('label'), 'type': typ,
+                            'y_hint': y_hint, 'status': 'pending', 'reason': reason})
+
         if typ == 'work':
-            area = q.get('area') or {}
-            ax = _num(area.get('x'), 0.07)
-            ay = _num(area.get('y'), min(0.94, y_hint + 0.03))
-            aw = _num(area.get('w'), 0.86)
-            ah = _num(area.get('h'), 0.20)
-            ah = min(ah, max(0.03, 0.97 - ay))      # 不能超出页面底部
-            box = [round(ax, 4), round(ay, 4),
-                   round(min(0.98, ax + aw), 4), round(min(0.97, ay + ah), 4)]
-            # 页面底部一行并列几道小题：只剩不到 6% 屏高，写整段过程必压下一题
-            compact = (box[3] - box[1]) < 0.06
-            items.append({**q, 'y': box[1], 'x': box[0],
-                          'w': round(box[2] - box[0], 4),
-                          'size': _num(area.get('size'), 30), 'box': box,
-                          'compact': compact})
+            if y_hint > 0.955:
+                continue        # 页脚广告/页码，不是题目
+            # 非选择题不再检测作答位置：只保留题干，答案由人工在网页上摆放
+            it = {**q, 'type': 'work', 'y': round(y_hint, 4), 'manual': True,
+                  'no_trace': True}
+            for k in ('box', 'area', 'x', 'w'):
+                it.pop(k, None)
+            items.append(it)
             continue
-        if typ == 'choice':
-            slot = ch_slots.get(id(q))
-            if slot is not None:
-                box = [round(slot['x0'] - 0.006, 4), round(slot['cy'] - 0.014, 4),
-                       round(slot['x1'] + 0.006, 4), round(slot['cy'] + 0.014, 4)]
-            else:
-                ln = _qnum_line(ocr_lines, qn, y_hint) if ocr_lines else None
-                if ln is None and ocr_lines:
-                    ln = _question_line(ocr_lines, y_hint, None)
-                if ln is not None:
-                    yy = round(float(ln['y']) + 0.014, 4)
-                    box = [round(max(0.12, float(ln['x1']) - 0.10), 4), yy,
-                           round(min(0.95, float(ln['x1']) - 0.005), 4), round(yy + 0.030, 4)]
-                else:
-                    cx = x_hint if x_hint is not None else 0.6
-                    box = [round(cx - 0.03, 4), round(y_hint - 0.015, 4),
-                           round(cx + 0.03, 4), round(y_hint + 0.015, 4)]
-        else:
-            grp = fl_slots.get(id(q))
-            if grp:
-                blanks = [[round(u['x0'] - 0.006, 4), round(u['cy'] - 0.028, 4),
-                           round(u['x1'] + 0.006, 4), round(u['cy'] + 0.004, 4)]
-                          for u in grp]
-                box = [min(b[0] for b in blanks), min(b[1] for b in blanks),
-                       max(b[2] for b in blanks), max(b[3] for b in blanks)]
-                # 同一行多个空：合成一条长答案框，让整段答案连写（和人工一致）
-                if len(blanks) > 1 and max(b[0] for b in blanks) - min(b[2] for b in blanks) < 0.30:
-                    blanks = [box]
-            else:
-                box = None
-                ln = _qnum_line(ocr_lines, qn, y_hint) if ocr_lines else None
-                if ln is not None:
-                    yy = round(float(ln['y']) + 0.028, 4)
-                    box = [round(max(0.12, float(ln['x1']) - 0.12), 4), yy,
-                           round(min(0.95, float(ln['x1'])), 4), round(yy + 0.030, 4)]
-                if box is None:
-                    b = _snap_fill_box(gray, y_hint, x_hint) if gray is not None else None
-                    if b is None and gray is not None:
-                        b = _line_end_box(gray, y_hint, 'fill')
-                    if b is not None:
-                        box = b
-                    else:
-                        cx = x_hint if x_hint is not None else 0.6
-                        box = [round(cx - 0.045, 4), round(y_hint - 0.022, 4),
-                               round(cx + 0.045, 4), round(y_hint + 0.008, 4)]
+        if typ in ('fill', 'fraction'):
+            if y_hint > 0.955:
+                continue
+            # 判断题/括号填空题：题干里确实有空括号才走括号；带“____”的填空
+            # 必须走印刷横线，否则会把公式里的“lim(”错当成答题括号
+            bb = None
+            if gray is not None and ocr_lines \
+                    and re.search(r'[（(]\s*[)）]', q.get('stem') or ''):
+                bb = _stem_bracket_box(gray, ocr_lines, qn, y_hint)
+            if bb:
+                it = {**q, 'type': typ, 'y': round(y_hint, 4), 'box': bb,
+                      'x': bb[0], 'w': round(bb[2] - bb[0], 4),
+                      'blanks': [bb], 'bracket_slot': True}
+                items.append(it)
+                continue
+            if not re.search(r'_{2,}', q.get('stem') or ''):
+                # 既没有空括号也没有印刷横线：出答案块，人工摆放
+                it = {**q, 'type': typ, 'y': round(y_hint, 4), 'manual': True,
+                      'no_trace': True,
+                      'blanks_n': max(1, _blank_count(q.get('stem')))}
+                for k in ('box', 'area', 'x', 'w'):
+                    it.pop(k, None)
+                items.append(it)
+                continue
+            # 有印刷横线：继续走下面的横线定位
+        # q 是跨大题的唯一 ID；label 才是印在题干上的编号（如 102 对应“(2)”）。
+        label = re.fullmatch(r'(?:\d+\s*-\s*)?[（(]?\s*(\d+)\s*[)）]?', str(q.get('label') or '').strip())
+        printed_qn = int(label.group(1)) if label else qn
+        section_lines = ocr_lines or []
+        if 'section' in q:
+            section_lines = []
+            section = 0
+            for ln in ocr_lines or []:
+                sn, title = _section_of(ln['text'])
+                if title is not None:
+                    section = sn if sn is not None else section + 1
+                elif section == q['section'] and not _OPT_RE.match(ln['text']):
+                    section_lines.append(ln)
+        line = _qnum_line(section_lines, printed_qn, y_hint) if printed_qn is not None else None
+        row = float(line['y']) if line else y_hint
+        # 不跨入下一个已识别题号行；没有 OCR 时 y 只用于筛选实测候选。
+        boundary = min((l['y'] for l in (ocr_lines or []) if l['y'] > row + 0.008
+                        and _qnum(l['text']) is not None), default=1.0)
+        # 填空横线可能折到下一行，按题目区域（到下一题号为止）放宽下方窗口
+        hi_win = 0.027
+        if typ in ('fill', 'fraction'):
+            hi_win = min(0.060, max(0.027, boundary - row))
+        near = [u for u in unds if -0.012 <= u['cy'] - row <= hi_win and u['cy'] < boundary]
+        if q.get('anchor_found') is False and typ in ('fill', 'fraction'):
+            near = recovered.get(id(q), [])
+        blanks = []
+        n_stem = _blank_count(q.get('stem'))
+        if typ == 'choice' and n_stem == 1:
+            stem = re.split(r'[（(]\s*[AＡ]\s*[)）]', q.get('stem') or '', maxsplit=1)[0]
+            if not re.search(r'[（(]\s*[)）]', stem) and not re.search(r'_{2,}', stem):
+                defer('题干没有可核实的空括号或横线；不使用选项或邻题')
+                continue
+            if q.get('anchor_found') is False:
+                # A wrapped stem can end in an empty bracket before its options.
+                continuations = [l for l in section_lines if abs(l['y'] - y_hint) <= .024
+                                 and not _OPT_RE.search(l['text'])
+                                 and re.search(r'[（(]\s*(?:[)）]|$)', l['text'].strip())]
+                if len(continuations) != 1:
+                    defer('未确认本题题干行')
+                    continue
+                line = continuations[0]
+                row = line['y']
+            # 题干折行时答案括号可能在下一行，按题干区域一起找
+            box = _stem_bracket_box(gray, section_lines, printed_qn, row) if section_lines else None
+            if box is not None:
+                bc = (box[1] + box[3]) / 2
+                if not (-0.020 <= bc - row <= 0.062 and bc < boundary):
+                    box = None
+            if box is None:
+                inside = [p for p in pairs
+                          if 0.12 <= p['x0'] and p['x1'] <= 0.92 and p['cy'] < boundary]
+                slot = min((p for p in inside if abs(p['cy'] - row) <= 0.018),
+                           key=lambda p: (abs(p['cy'] - row), -p['x0']), default=None)
+                if slot is None:
+                    # 题干折行、OCR 漏掉那一行时，答案括号会单独占据下一行行首
+                    lead = [p for p in inside
+                            if 0.004 <= p['cy'] - row <= 0.062
+                            and _line_leading(gray, p)]
+                    if lead:
+                        slot = min(lead, key=lambda p: (p['cy'] - row, -p['x0']))
+                if slot is not None:
+                    box = [slot['x0'] - 0.006, slot['cy'] - 0.014,
+                           slot['x1'] + 0.006, slot['cy'] + 0.014]
+            if box is not None:
                 blanks = [box]
-            box = [round(float(v), 4) for v in box]
-            y = round((box[1] + box[3]) / 2, 4)
-            x = round((box[0] + box[2]) / 2, 4)
-            items.append({**q, 'y': y, 'x': x, 'box': box,
-                          'blanks': blanks if len(blanks) > 1 else None})
+        if typ != 'choice' or (not blanks and re.search(r'_{2,}', q.get('stem') or '')):
+            if near:
+                first = min(near, key=lambda u: abs(u['cy'] - row))
+                grp = sorted((u for u in near if abs(u['cy'] - first['cy']) <= 0.014),
+                             key=lambda u: u['x0'])
+                if len(grp) != n_stem:
+                    defer(f'需要 {n_stem} 个横线槽位，检测到 {len(grp)} 个')
+                    continue
+                # 横线左端常和紧跟的“=”“是”笔画连在一起，按上一段文字右缘裁掉
+                adj = []
+                for u in grp:
+                    uu = dict(u)
+                    if ocr_lines:
+                        near = [l for l in ocr_lines
+                                if abs(float(l['y']) - float(u['cy'])) <= 0.020
+                                and float(u['x0']) - 0.05 <= float(l['x1']) <= float(u['x1']) - 0.01]
+                        if near:
+                            xe = max(float(l['x1']) for l in near) + 0.006
+                            if xe > uu['x0'] and uu['x1'] - xe >= 0.045:
+                                uu['x0'] = round(xe, 4)
+                    adj.append(uu)
+                grp = adj
+                blanks = [[round(u['x0'] - 0.004, 4), round(u['cy'] - 0.030, 4),
+                           round(u['x1'] + 0.004, 4), round(float(u['cy']), 4)]
+                          for u in grp]
+        if not blanks:
+            defer(f'题干行 y={row:.4f} 附近没有检测到可确认的作答槽位')
             continue
+        conflict = None
+        for b in blanks:
+            for prev, owner in used:
+                overlap = min(prev[2], b[2]) - max(prev[0], b[0])
+                if (abs((prev[1] + prev[3] - b[1] - b[3]) / 2) <= 0.015
+                        and overlap >= 0.65 * min(prev[2] - prev[0], b[2] - b[0])):
+                    conflict = owner
+        if conflict is not None:
+            defer(f'与 Q{conflict} 的作答槽位重复')
+            continue
+        used.extend((b, q.get('q')) for b in blanks)
+        box = [round(min(b[0] for b in blanks), 4), round(min(b[1] for b in blanks), 4),
+               round(max(b[2] for b in blanks), 4), round(max(b[3] for b in blanks), 4)]
         y = round((box[1] + box[3]) / 2, 4)
         x = round((box[0] + box[2]) / 2, 4)
-        items.append({**q, 'y': y, 'x': x, 'box': box})
+        items.append({**q, 'y': y, 'x': x, 'box': box,
+                      'blanks': blanks if len(blanks) > 1 else None})
     return items
 
 
@@ -1913,6 +2833,8 @@ def _draw_plan(image, items, out_png):
     colors = {'choice': (30, 90, 220), 'fill': (220, 60, 40),
               'fraction': (220, 60, 40), 'work': (20, 150, 90)}
     for it in items:
+        if not it.get('box'):
+            continue        # 非选择题已改为人工摆放，没有自动框
         x0, y0, x1, y1 = it['box']
         c = colors.get(it.get('type'), (120, 120, 120))
         d.rectangle([x0 * W, y0 * H, x1 * W, y1 * H], outline=c, width=3)
@@ -1993,16 +2915,113 @@ def _filter_by_scope(questions, types, nums):
     return out
 
 
-def run_scan(image, task, workspace):
-    """第一轮：只扫描定位，输出 plan.json + 框选图，不落笔。"""
+_INSTR_KEYS = ('答题卡', '注意事项', '考生', '考试', '试卷', '禁止', '不得', '作答无效',
+               '绝密', '启用前', '试卷类型', '满分', '签字笔', '铅笔', '橡皮', '漏涂', '贴条形码')
+_BAD_ANS = ('无效题', '无效', '无法', '看不清', '不能确定', '不确定', '无解', '此题略')
+
+
+def _is_instruction(text):
+    """试卷开头的注意事项/考生须知不是题，别把它当成填空题写到卷面上。"""
+    t = re.sub(r'\s+', '', text or '')
+    if len(t) < 12:
+        return False
+    return sum(1 for k in _INSTR_KEYS if k in t) >= 2
+
+
+def _bad_answer(text):
+    """模型答不出来时会返回“无效题/无法判断”，这种字绝不能写到卷子上。"""
+    t = (text or '').strip()
+    if not t:
+        return True
+    if '无效' in t or (len(t) <= 10 and any(k in t for k in _BAD_ANS)):
+        return True
+    return re.fullmatch(r'[\-—–_?？\s]+', t) is not None
+
+
+def _near_empty_bracket(lines, y, win=0.022):
+    for ln in lines or []:
+        if abs(ln['y'] - y) <= win and re.search(r'[（(]\s*[）)]', ln['text']):
+            return True
+    return False
+
+
+def _overlap_score(a, b):
+    """两条文字最长公共片段（按 4~8 个字符算），用来确认 OCR 行是不是这道题的。"""
+    a2 = re.sub(r'[\s\W_]+', '', a or '')
+    b2 = re.sub(r'[\s\W_]+', '', b or '')
+    for n in (8, 6, 5, 4):
+        if n > len(a2):
+            continue
+        for i in range(0, len(a2) - n + 1):
+            if a2[i:i + n] in b2:
+                return n
+    return 0
+
+
+def _option_box(lines, y_hint, letter, stem=''):
+    """没有“（ ）”可填的卷子：把答案写在正确选项字母上方（相当于圈选）。"""
+    letter = (letter or '').upper()
+    if not letter or not lines:
+        return None
+    pat = re.compile(r'(?:[（(]\s*%s\s*[)）])|(?:(?<![A-Za-z])%s\s*[.、．])' % (letter, letter))
+    best = None
+    for ln in lines or []:
+        if abs(ln['y'] - y_hint) > 0.06:
+            continue
+        # 必须是“这一题”的选项行，不能拿下一题的选项行来凑
+        if stem and _overlap_score(stem, ln['text']) < 4:
+            continue
+        # 优先用 OCR 的独立文字块：选项字母往往自成一个框，位置比按字宽估算准
+        for part in ln.get('items') or []:
+            m = pat.search(part['text'])
+            if not m:
+                continue
+            cand = [round(part['x0'] - 0.002, 4), round(ln['y'] - 0.034, 4),
+                    round(max(part['x1'], part['x0'] + 0.020), 4), round(ln['y'] - 0.004, 4)]
+            score = abs(ln['y'] - y_hint) - 0.001
+            if best is None or score < best[0]:
+                best = (score, cand)
+        if best is not None:
+            continue
+        m = pat.search(ln['text'])
+        if not m:
+            continue
+        t = ln['text']
+        w = ln['x1'] - ln['x0']
+        x0 = ln['x0'] + w * m.start() / max(1, len(t))
+        x1 = ln['x0'] + w * m.end() / max(1, len(t))
+        cand = [round(x0 - 0.002, 4), round(ln['y'] - 0.034, 4),
+                round(max(x1, x0 + 0.020), 4), round(ln['y'] - 0.004, 4)]
+        score = abs(ln['y'] - y_hint)
+        if best is None or score < best[0]:
+            best = (score, cand)
+    return best[1] if best else None
+
+
+def run_scan(image, task, workspace, ocr='auto', profile=None):
+    """第一轮：只扫描定位，输出 plan.json + 框选图，不落笔。
+
+    ocr=auto  在线视觉优先，失败回退本地 GLM-OCR
+    ocr=local 强制本地 GLM-OCR（不联网）
+    ocr=remote 只在线视觉，不回退本地
+    """
     if not image:
         print('缺少 --image')
         return 2
+    ocr = ocr if ocr in ('auto', 'local', 'remote') else 'auto'
     vision = _vision_cfg()
-    if not (vision.get('base') and vision.get('model')):
+    if ocr == 'local':
+        print('[scan] 识图引擎：本地 GLM-OCR（不联网）')
+    elif ocr == 'remote':
+        print('[scan] 识图引擎：在线视觉模型（不回退本地）')
+    else:
+        print('[scan] 识图引擎：在线优先，失败回退本地 GLM-OCR')
+    if ocr != 'local' and not (vision.get('base') and vision.get('model')):
         print('[scan] 未配置视觉模型，改用本地 OCR')
     ws = Path(workspace).resolve()
     ws.mkdir(parents=True, exist_ok=True)
+    # 新扫描会替换 scan.png，不能让旧计划继续指向新图片。
+    (ws / 'plan.json').unlink(missing_ok=True)
     print('[scan] 1/4 生成扫描件')
     scan, work, kind = _make_scan(image, ws)
     print(f'[scan] 扫描件完成：{scan.name}')
@@ -2010,14 +3029,20 @@ def run_scan(image, task, workspace):
 
     print('[scan] 2/4 整页转写')
     data = None
-    if vision.get('base') and vision.get('model') and vision.get('key'):
+    if ocr != 'local' and vision.get('base') and vision.get('model') and vision.get('key'):
         data = _vision_json(image, task, vision)
+        if data:
+            print(f'[scan] 视觉模型转写完成：{len(data.get("questions") or [])} 题')
+    if not data and ocr != 'remote':
+        # 在线视觉模型失败时，用本机 GLM-OCR（Folio-OCR 同款）接手
+        data = _local_ocr_json(image, task)
     if data:
         questions = _sanitize(_normalize_types(data.get('questions') or []))
     else:
         print('[scan] 视觉模型不可用，改用本地 OCR 提取题目')
         questions = _sanitize(_normalize_types(_ocr_questions(_enhance_gray(gray))))
     _drop_bad_x(questions)
+    page_questions = questions
     types, nums = _task_scope(task)
     if types or nums:
         total = len(questions)
@@ -2044,12 +3069,20 @@ def run_scan(image, task, workspace):
         ocr_lines = None
     print(f'[scan] OCR 行数：{0 if not ocr_lines else len(ocr_lines)}')
     try:
-        items = _plan_items(questions, ch_rows, fl_rows, gray, ocr_lines)
+        pending = []
+        items = _plan_items(page_questions, ch_rows, fl_rows, gray, ocr_lines, pending)
+        selected = {q['q'] for q in questions}
+        items = [it for it in items if it['q'] in selected]
+        pending = [it for it in pending if it['q'] in selected]
     except Exception as e:
-        print(f'[scan] 定位失败，改用兜底框：{e}')
-        items = _fallback_items(questions)
+        print(f'[scan] 定位失败，未生成计划：{e}')
+        return 1
+    for entry in pending:
+        print(f"[scan] Q{entry['q']} 待处理：{entry['reason']}")
     # 工作图上的框映射回原图方向，扫描件保持用户看到的方向
     for it in items:
+        if not it.get('box'):
+            continue        # 非选择题没有自动框
         it['box'] = _map_box_back(it['box'], kind)
         b = it['box']
         it['area'] = {'x': b[0], 'y': b[1],
@@ -2061,7 +3094,9 @@ def run_scan(image, task, workspace):
             it['x'] = (b[0] + b[2]) / 2
             it['y'] = (b[1] + b[3]) / 2
     plan = {'image': Path(image).name, 'scan': scan.name,
-            'questions': questions, 'items': items}
+            'questions': questions, 'items': items, 'pending': pending,
+            'status': ('partial' if items else 'unlocated') if pending else 'complete',
+            'profile': dict(profile or {})}
     (ws / 'plan.json').write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding='utf-8')
     doc_png = ws / 'document.png'
     try:
@@ -2073,23 +3108,31 @@ def run_scan(image, task, workspace):
     sh, sw = cv2.imdecode(np.fromfile(str(scan), dtype=np.uint8),
                           cv2.IMREAD_GRAYSCALE).shape[:2]
     doc = {'scan': scan.name, 'doc': doc_png.name if doc_png.exists() else '',
-           'size': [sw, sh], 'questions': questions, 'targets': items}
+           'size': [sw, sh], 'questions': questions, 'targets': items, 'pending': pending}
     (ws / 'document.json').write_text(json.dumps(doc, ensure_ascii=False, indent=1),
                                       encoding='utf-8')
     lines_txt = [f"扫描件 {scan.name}  {sw}x{sh}", '']
+    manual_n = 0
     for it in items:
-        b = it['box']
         stem = re.sub(r'\s+', ' ', str(it.get('stem') or ''))[:60]
         lines_txt.append(f"Q{it.get('q')} [{it.get('type')}] {stem}")
-        lines_txt.append(f"    落笔框 [{b[0]:.3f},{b[1]:.3f}] - [{b[2]:.3f},{b[3]:.3f}]")
+        b = it.get('box')
+        if b:
+            lines_txt.append(f"    落笔框 [{b[0]:.3f},{b[1]:.3f}] - [{b[2]:.3f},{b[3]:.3f}]")
+        else:
+            manual_n += 1
+            lines_txt.append('    非选择题：作答时生成手写块，人工拖放')
+    lines_txt.extend(f"Q{e['q']} 待处理：{e['reason']}" for e in pending)
     (ws / 'document.txt').write_text('\n'.join(lines_txt), encoding='utf-8')
     out = ws / f'{Path(image).stem}_框选图.png'
     try:
         _draw_plan(scan, items, out)
     except Exception as e:
         print(f'[scan] 框选图绘制失败：{e}')
-    print(f'[scan] 4/4 完成：{len(items)} 题，框选图 {out.name}')
-    return 0
+    auto_n = len(items) - manual_n
+    print(f'[scan] 4/4 自动定位 {auto_n} 题，非选择题 {manual_n} 题（人工摆放），'
+          f'待处理 {len(pending)} 题，框选图 {out.name}')
+    return 0 if items else 1
 
 
 def _split_answer(ans, n):
@@ -2100,41 +3143,79 @@ def _split_answer(ans, n):
     return parts if len(parts) == n else [ans]
 
 
-def _commands_from_plan(items, solutions, gray=None):
+def _commands_from_plan(items, solutions, gray=None, profile=None, lines=None):
+    profile = dict(profile or {})
+    try:
+        scale = max(0.5, min(2.0, float(profile.get('size_scale') or 1.0)))
+    except (TypeError, ValueError):
+        scale = 1.0
+    H = gray.shape[0] if gray is not None else 1700
+    unit = H / 1700.0      # 小图/大图统一按页面高度换算字号，不然小照片上字会糊成一坨
+    # 正确率：按“向下取整”算，正确率 85% × 10 道 = 8 道对、2 道故意写错
+    wrong_idx = set()
+    ch_idx = [i for i, it in enumerate(items) if (it.get('type') or '') == 'choice']
+    if profile.get('accuracy') is not None and ch_idx:
+        try:
+            rate = max(0.0, min(100.0, float(profile['accuracy'])))
+        except (TypeError, ValueError):
+            rate = 100.0
+        n_ok = int(len(ch_idx) * rate / 100.0)
+        n_bad = len(ch_idx) - n_ok
+        if n_bad > 0:
+            wrong_idx = set(random.sample(ch_idx, n_bad))
+            print(f'[render] 正确率 {rate:g}%：{len(ch_idx)} 道选择题，写对 {n_ok} 道，'
+                  f'故意写错 {n_bad} 道')
     commands = []
     for i, it in enumerate(items):
         if it.get('skip'):
             continue
+        if it.get('manual'):
+            continue        # 非选择题只出答案块，由人工拖放后定稿
         s = solutions[i] if i < len(solutions) else {}
         typ = (it.get('type') or 'fill').lower()
         q = it.get('q')
+        if typ != 'work' and _bad_answer(s.get('answer')):
+            print(f'[render] 跳过无效答案 q={q}：{str(s.get("answer"))[:20]}')
+            continue
         if typ == 'work':
             wbox = it.get('box') or []
             if it.get('compact'):
                 continue
             lines = s.get('lines') or []
-            lines = [_normalize_math(x) for x in lines if str(x).strip()]
+            # 一行里藏着矩阵时会带出换行，拆开后再交给渲染器
+            lines = [ln.strip() for x in lines if str(x).strip()
+                     for ln in _normalize_math(x).split('\n') if ln.strip()]
             # 教材页一行并列三道小题时，单题高度不足 5% 屏高，写整段过程必压下一题
             if len(wbox) == 4 and (float(wbox[3]) - float(wbox[1])) < 0.05:
                 continue
-            if not lines:
+            if not lines or any(_bad_answer(line) for line in lines):
                 continue
             commands.append({'q': q, 'type': 'work',
                              'x': float(it.get('x', 0.07)), 'y': float(it.get('y', 0.3)),
-                             'w': float(it.get('w', 0.86)), 'size': float(it.get('size', 30)),
+                             'w': float(it.get('w', 0.86)),
+                             'size': round(float(it.get('size', 30)) * scale * unit, 1),
                              'lines': lines})
         elif typ == 'choice':
-            m = re.search(r'[A-Da-d]', _normalize_math(s.get('answer', '')))
+            m = re.fullmatch(r'[A-Da-d]', _normalize_math(s.get('answer', '')).strip())
             if not m:
                 continue
-            commands.append({'q': q, 'type': 'choice', 'text': m.group().upper(),
-                             'y': float(it.get('y', 0.5)),
-                             'lock': [float(v) for v in it['box']]})
+            box = [float(v) for v in it['box']]
+            hh = box[3] - box[1] if len(box) == 4 else 0.028
+            text = m.group().upper()
+            if i in wrong_idx:      # 正确率不足时，这一题故意写错
+                text = random.choice([c for c in 'ABCD' if c != text])
+            yy = float(it.get('y', 0.5))
+            # 已确认的括号是唯一落笔位置；渲染阶段不能重新选择选项行。
+            size = max(0.015 * H, min(0.034 * H, hh * H * 0.95)) * scale
+            commands.append({'q': q, 'type': 'choice', 'text': text,
+                             'label': it.get('label') or str(q),
+                             'y': yy, 'size': round(size, 1),
+                             'lock': box, 'size_locked': True})
         else:
             ans = _normalize_math(s.get('answer', ''))
             ans = re.sub(r'\balpha\b', 'α', ans)
             ans = re.sub(r'\bbeta\b', 'β', ans)
-            ans = ans.replace('>=', '≥').replace('<=', '≤')
+            ans = ans.replace('>=', '≥').replace('<=', '≤').replace('\n', ' ')
             if not ans:
                 continue
             blanks = it.get('blanks') or ([it['box']] if it.get('box') else [])
@@ -2142,9 +3223,9 @@ def _commands_from_plan(items, solutions, gray=None):
             if len(parts) != len(blanks):
                 blanks = [it.get('box')] if it.get('box') else []
             for bi, part in enumerate(parts):
+                # “K=…”、“dR/dS=…”这种前缀不重复写，横线已经印了
+                part = re.sub(r'^[A-Za-z\\/]{1,10}\s*=\s*', '', part).strip() or part
                 box = blanks[bi] if bi < len(blanks) else None
-                if box:
-                    box = _extend_fill_box(gray, box, part)
                 frac = _as_fraction(part)
                 cy = ((box[1] + box[3]) / 2) if box else float(it.get('y', 0.5))
                 cmd = {'q': q, 'type': 'fraction', 'num': frac[0], 'den': frac[1],
@@ -2153,6 +3234,9 @@ def _commands_from_plan(items, solutions, gray=None):
                 if frac and box and (box[2] - box[0]) < 0.12:
                     # 教材页行距密，分数不能按默认 50 号，否则会压到上一行
                     cmd['size'] = 30
+                else:
+                    cmd['size'] = 50
+                # 非选择题回到原来的限制：按横线宽度收缩，不放大、不越界
                 if box:
                     cmd['lock'] = [float(v) for v in box]
                 elif it.get('x') is not None:
@@ -2163,7 +3247,123 @@ def _commands_from_plan(items, solutions, gray=None):
     return {'style': 'pen', 'items': commands}
 
 
-def run_render(image, task, workspace, retries=2, trace='more'):
+_SUP = {'0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶',
+        '7': '⁷', '8': '⁸', '9': '⁹', '+': '⁺', '-': '⁻', '−': '⁻', '=': '⁼',
+        '(': '⁽', ')': '⁾', ' ': ' ', 'a': 'ᵃ', 'b': 'ᵇ', 'c': 'ᶜ', 'd': 'ᵈ',
+        'e': 'ᵉ', 'f': 'ᶠ', 'g': 'ᵍ', 'h': 'ʰ', 'i': 'ⁱ', 'j': 'ʲ', 'k': 'ᵏ',
+        'l': 'ˡ', 'm': 'ᵐ', 'n': 'ⁿ', 'o': 'ᵒ', 'p': 'ᵖ', 'q': 'ᵠ', 'r': 'ʳ',
+        's': 'ˢ', 't': 'ᵗ', 'u': 'ᵘ', 'v': 'ᵛ', 'w': 'ʷ', 'x': 'ˣ', 'y': 'ʸ',
+        'z': 'ᶻ'}
+
+
+_SUP_CHARS = '⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱˣʸᵃᵇᶜᵈᵉᶠᵍʰʲᵏˡᵐᵒᵖʳˢᵗᵘᵛʷᶻ'
+_SUP_FONT = str(TOOL_DIR / 'fonts' / 'qishan.ttf')
+_MATH_CHARS = 'αβγθλμπσφω≥≤≠≈∫∑√∞→±×÷'
+
+
+def _line_font(ln):
+    """上标字符只有 qishan 字体能画，优先用它；其余按原规则选字体。"""
+    import api
+    if any(ch in ln for ch in _SUP_CHARS):
+        return _SUP_FONT
+    return api.FALLBACK if any(ch in ln for ch in _MATH_CHARS) else api.FONT
+
+
+def _human_power(text):
+    """把 x^2 / x^(sin x) 这类写法转成人类手写的上标。"""
+    def rep(m):
+        body = m.group(1) or m.group(2) or m.group(3) or ''
+        if not body:
+            return m.group(0)
+        sup = ''.join(_SUP.get(ch, '') for ch in body)
+        return sup if len(sup) == len(body) else m.group(0)
+    return re.sub(r'\^(?:\{([^{}]*)\}|\(([^()]*)\)|(-?[A-Za-z0-9]+))', rep, text)
+
+
+def _block_texts(it, sol):
+    """把一道非选择题的答案拆成若干块；每块是一组行。"""
+    typ = (it.get('type') or 'fill').lower()
+    s = sol or {}
+    if typ == 'work':
+        lines = s.get('lines') or []
+        if isinstance(lines, str):
+            lines = lines.split('\n')
+        lines = [_human_power(_normalize_math(str(x)).strip()) for x in lines if str(x).strip()]
+        if not lines and s.get('answer'):
+            lines = [_human_power(_normalize_math(str(s['answer'])).strip())]
+        # 一行里如果藏着矩阵，会带出换行，拆成真正的多行再渲染
+        flat = []
+        for ln in lines:
+            flat.extend([p.strip() for p in ln.split('\n') if p.strip()])
+        lines = flat
+        return [lines] if lines else []
+    ans = _human_power(_normalize_math(s.get('answer', '') or ''))
+    ans = re.sub(r'\balpha\b', 'α', ans)
+    ans = re.sub(r'\bbeta\b', 'β', ans)
+    ans = ans.replace('>=', '≥').replace('<=', '≤').strip()
+    if not ans:
+        return []
+    if '\n' in ans:
+        # 矩阵/多行答案：一个块里竖着写，别拆散也别塞回一行
+        return [[ln.strip() for ln in ans.split('\n') if ln.strip()]]
+    n = max(1, int(it.get('blanks_n') or 1))
+    parts = _split_answer(ans, n) if n > 1 else [ans]
+    return [[p.strip()] for p in parts if p.strip()]
+
+
+def _render_block_png(lines, size, out_path, profile=None):
+    """把答案行画成透明手写块，只用于网页托盘预览。"""
+    import api
+    layers = []
+    for ln in lines:
+        fp = _line_font(ln)
+        layers.append(api.text_layer(ln, size, fp, 0, api.INK, thicken=0,
+                                     jitter=True, seed=abs(hash(ln)) % 997,
+                                     profile=profile))
+    pad, gap = 8, max(4, int(size * 0.22))
+    w = max(x.width for x in layers) + pad * 2
+    h = sum(x.height for x in layers) + gap * (len(layers) - 1) + pad * 2
+    img = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+    y = pad
+    for x in layers:
+        img.paste(x, (pad, y), x)
+        y += x.height + gap
+    # 裁到墨迹边缘：网页上的框就贴着字，拖动时框和字一起走，不会错位
+    b = img.getbbox()
+    if b:
+        m = 3
+        img = img.crop((max(0, b[0] - m), max(0, b[1] - m),
+                        min(img.width, b[2] + m), min(img.height, b[3] + m)))
+    img.save(out_path)
+    return img.size
+
+
+def _write_blocks(ws, items, solutions, profile=None, size=36):
+    """非选择题答案渲染成透明块 + blocks.json，等网页人工拖放。"""
+    out = []
+    for i, it in enumerate(items):
+        if not it.get('manual') or it.get('skip'):
+            continue
+        sol = solutions[i] if i < len(solutions) else {}
+        q = str(it.get('q'))
+        for k, lines in enumerate(_block_texts(it, sol)):
+            fn = f'block_{re.sub("[^0-9A-Za-z_-]", "_", q)}_{k}.png'
+            try:
+                w, h = _render_block_png(lines, size, ws / fn, profile=profile)
+            except Exception as e:
+                print(f'[render] 生成答案块失败 q={q}：{type(e).__name__}: {e}')
+                continue
+            out.append({'q': it.get('q'), 'label': it.get('label') or str(it.get('q')),
+                        'idx': k, 'lines': lines, 'size': size,
+                        'file': fn, 'w': w, 'h': h})
+    (ws / 'blocks.json').write_text(
+        json.dumps(out, ensure_ascii=False, indent=1), encoding='utf-8')
+    if out:
+        print(f'[render] 手写答案块 {len(out)} 个，等待人工拖放')
+    return out
+
+
+def run_render(image, task, workspace, retries=2, trace='more', profile=None):
     """第二轮：严格按 plan.json 里确认过的位置解题、落笔。"""
     ws = Path(workspace).resolve()
     p = ws / 'plan.json'
@@ -2173,51 +3373,103 @@ def run_render(image, task, workspace, retries=2, trace='more'):
     plan = json.loads(p.read_text(encoding='utf-8'))
     questions = plan.get('questions') or []
     items = plan.get('items') or []
+    # 先把考生须知/注意事项剔掉，再解题，保证 items 与 answers 顺序一致
+    questions = [q for q in questions if not _is_instruction(q.get('stem'))]
+    items = [it for it in items if not _is_instruction(it.get('stem'))]
     types, nums = _task_scope(task)
     if types or nums:
         questions = _filter_by_scope(questions, types, nums)
         items = _filter_by_scope(items, types, nums)
         kept = '、'.join(str(it.get('q')) for it in items)
         print(f'[render] 按作答要求只作答 {len(items)} 题：{kept}')
-    if not questions or not items:
-        print('[render] plan.json 不完整')
+    pending_ids = {str(entry['q']) for entry in plan.get('pending', [])}
+    if pending_ids.intersection(str(it['q']) for it in items):
+        print('[render] 计划中同一题同时标记为已确认和待处理，请重新扫描')
         return 1
+    questions = [q for q in questions if str(q['q']) not in pending_ids]
+    if pending_ids:
+        print('[render] 待处理题不送解题、不落笔：' + '、'.join(sorted(pending_ids)))
+    # 扫描时被过滤掉的题（页脚广告等）不会出现在 items 里，这里同步剔除
+    keep_ids = {str(it['q']) for it in items}
+    questions = [q for q in questions if str(q['q']) in keep_ids]
+    if not questions or not items:
+        print('[render] 没有可落笔的已确认题目')
+        return 1
+    questions = _by_question(items, questions)
     print(f'[render] 按确认位置作答：{len(items)} 题')
     stem = Path(image).stem
     out_png = ws / f'{stem}_作答_API.png'
     calib = ws / f'{stem}_校准_API.png'
     render_img = ws / plan.get('scan', 'scan.png')
-    if not render_img.exists():
-        render_img = Path(image)
+    if not render_img.is_file() and (ws / 'document.png').is_file():
+        render_img = ws / 'document.png'
+    if not render_img.is_file():
+        print('[render] 缺少建立坐标时使用的扫描底图，请重新扫描')
+        return 1
     gray2 = None
     try:
         gray2 = cv2.imdecode(np.fromfile(str(render_img), dtype=np.uint8),
                              cv2.IMREAD_GRAYSCALE)
     except Exception:
         gray2 = None
-    solutions = _solve(questions)
-    alt = _solve(questions, alt=True)
-    solutions = _reconcile(questions, solutions, alt)
-    solutions = _audit_bounds(questions, solutions)
-    solutions = _ensure_work(questions, solutions)
-    commands = _commands_from_plan(items, solutions, gray2)
-    if plan.get('profile'):
-        commands['profile'] = plan['profile']
+    try:
+        solutions = _solve(questions)
+        alt = _solve(questions, alt=True)
+        solutions = _reconcile(questions, solutions, alt)
+        solutions = _audit_bounds(questions, solutions)
+        solutions = _ensure_work(questions, solutions)
+    except Exception as e:
+        print(f'[render] 解题模型调用失败：{type(e).__name__}: {e}')
+        print('[render] 请检查解题模型的 Key、余额和网络后重试')
+        return 1
+    prof = dict(plan.get('profile') or {})
+    prof.update(profile or {})
+    commands = _commands_from_plan(items, solutions, gray2, profile=prof)
+    if prof:
+        commands['profile'] = prof
+        # 涂改：前端勾选的方式 + 明确“涂改几处”
+        commands['fix_rate'] = max(0.0, min(1.0, float(prof.get('correction') or 0) / 100.0))
+        commands['fix_style'] = prof.get('fix_styles') or prof.get('fix_style') or 'mix'
+        if prof.get('fix_count') is not None:
+            commands['fix_count'] = max(0, int(prof['fix_count']))
+        if commands.get('fix_count') or commands['fix_rate'] > 0:
+            print(f"[render] 涂改 {commands.get('fix_count', round(commands['fix_rate'] * 100))} 处"
+                  f"（fix_style={commands['fix_style']}）")
+        print(f"[render] 正确率 {prof.get('accuracy', 100)}%，字号 {round(float(prof.get('size_scale', 1)) * 100)}%，"
+              f"笔重 {round(float(prof.get('weight', 1)) * 100)}%")
     trace_level = plan.get('trace') or trace or 'more'
+    trace_count = prof.get('trace_count')
+    if prof.get('trace_pct') is not None:
+        trace_count = round(float(prof['trace_pct']) / 100.0 * len(items))
     if trace_level != 'none' and plan.get('traces', True):
         try:
-            tr = _auto_traces(gray2, items, solutions, trace_level)
+            tr = _auto_traces(gray2, items, solutions, 'more',
+                              max_n=int(trace_count) if trace_count is not None else None)
+            if trace_count is not None:
+                tr = tr[:max(0, int(trace_count))]
             if tr:
                 commands['traces'] = tr
-                print(f'[render] 做题痕迹：{len(tr)} 条（{trace_level}）')
+                print(f'[render] 做题痕迹：{len(tr)} 条')
         except Exception as e:
             print(f'[render] 做题痕迹生成失败：{type(e).__name__}: {e}')
-    if not commands['items']:
-        print('[render] 没有可落笔的答案')
+    expected = [str(it['q']) for it in items
+                if not it.get('skip') and not it.get('manual')
+                for _ in (it.get('blanks') or [None])]
+    _write_blocks(ws, items, solutions, profile=prof)
+    if not expected:
+        # 整页没有选择题：直接把扫描件当底图，等人工摆放答案块
+        out_png.write_bytes(render_img.read_bytes())
+        (ws / 'layout.json').write_text(json.dumps(
+            {'size': [], 'style': 'pen', 'items': []}, ensure_ascii=False),
+            encoding='utf-8')
+        print(f'[render] 没有可自动落笔的选择题，只生成手写答案块：{out_png}')
+        return 0
+    if expected != [str(c['q']) for c in commands['items']]:
+        print('[render] 应答题号或空数与落笔指令不一致，停止交付')
         return 1
     last_rep = []
     for attempt in range(retries + 1):
-        r, rep = _render(render_img, ws, commands, out_png, calib, no_align=True)
+        r, rep = _render(render_img, ws, commands, out_png, calib, no_align=True, rectify_off=True)
         if rep is None:
             print('[render] 渲染报告解析失败：' + (r.stderr or r.stdout)[-400:])
             return 1
@@ -2228,11 +3480,14 @@ def run_render(image, task, workspace, retries=2, trace='more'):
             print(f"[render] q{it.get('q')} {it.get('type')} ok={it.get('ok')} "
                   f"size={it.get('size')} drift=({d[0]},{d[1]})")
         bad = [it for it in items_rep if not it.get('ok')]
+        if r.returncode or [str(it.get('q')) for it in items_rep] != expected:
+            print('[render] 渲染报告不完整，停止交付')
+            return 1
         if not bad:
             _write_layout(ws, render_img, commands, items_rep)
             print(f'[render] 完成，全部通过：{out_png}')
             return 0
-        if attempt >= retries:
+        if attempt >= retries or any(commands['items'][i].get('lock') for i, it in enumerate(items_rep) if not it.get('ok')):
             break
         bad_idx = {i for i, it in enumerate(items_rep) if not it.get('ok')}
         for i, it in enumerate(commands['items']):
@@ -2292,8 +3547,10 @@ def _write_layout_impl(ws, render_img, commands, report):
         box = [round(max(0.0, min(1.0, v)), 4) for v in box]
         if box[2] <= box[0] or box[3] <= box[1]:
             continue
-        items.append({'q': cmd.get('q'), 'type': cmd.get('type'), 'box': box,
+        items.append({'q': cmd.get('q'), 'label': cmd.get('label') or str(cmd.get('q')),
+                      'type': cmd.get('type'), 'box': box,
                       'size': (rep or {}).get('size') or cmd.get('size'),
+                      'size_locked': bool(cmd.get('size_locked')),
                       'text': cmd.get('text'), 'num': cmd.get('num'),
                       'den': cmd.get('den'), 'lines': cmd.get('lines')})
     data = {'size': [W, H], 'style': commands.get('style', 'pen'), 'items': items,
@@ -2301,6 +3558,35 @@ def _write_layout_impl(ws, render_img, commands, report):
             'traces': commands.get('traces') or []}
     (Path(ws) / 'layout.json').write_text(
         json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+
+
+def _paste_blocks(out_png, ws, items):
+    """把网页上看到的手写块按框直接贴到定稿，保证所见即所得。"""
+    if not items:
+        return 0
+    img = Image.open(out_png).convert('RGB')
+    W, H = img.size
+    n = 0
+    for it in items:
+        name = str(it.get('blockFile') or '')
+        f = ws / name
+        if not name or not f.exists():
+            print(f'[compose] 缺少答案块文件：{name or "(空)"}')
+            return -1
+        src = Image.open(f).convert('RGBA')
+        b = [float(v) for v in it['box']]
+        w = max(2, int((b[2] - b[0]) * W))
+        h = max(2, int((b[3] - b[1]) * H))
+        src = src.resize((w, h), Image.LANCZOS)
+        rot = float(it.get('rot') or 0)
+        if rot:
+            src = src.rotate(-rot, expand=True, resample=Image.BICUBIC)
+        x = int(b[0] * W + w / 2 - src.width / 2)
+        y = int(b[1] * H + h / 2 - src.height / 2)
+        img.paste(src, (x, y), src)
+        n += 1
+    img.save(out_png)
+    return n
 
 
 def run_compose(image, task, workspace, trace='more'):
@@ -2312,10 +3598,17 @@ def run_compose(image, task, workspace, trace='more'):
         return 2
     layout = json.loads(lp.read_text(encoding='utf-8'))
     cmds = []
+    pastes = []
+    auto_valid = 0
     for it in layout.get('items') or []:
         typ = (it.get('type') or 'fill').lower()
         box = [float(v) for v in (it.get('box') or [])]
         if len(box) != 4 or box[2] <= box[0] or box[3] <= box[1]:
+            continue        # 没摆到卷面上的块不参与定稿
+        if it.get('blockFile') and typ in ('work', 'fill', 'fraction'):
+            pastes.append(it)   # 非选择题：直接贴网页上看到的那张手写图
+            continue
+        if it.get('manual'):
             continue
         if typ == 'work':
             lines = it.get('lines') or []
@@ -2324,7 +3617,9 @@ def run_compose(image, task, workspace, trace='more'):
             cmds.append({'q': it.get('q'), 'type': 'work',
                          'x': round(box[0], 4), 'y': round(box[1], 4),
                          'w': round(max(0.05, box[2] - box[0]), 4),
-                         'size': float(it.get('size') or 30), 'lines': lines})
+                         'size': float(it.get('size') or 30), 'lines': lines,
+                         'rot': float(it.get('rot') or 0)})
+            auto_valid += 1
             continue
         cmd = {'q': it.get('q'), 'type': typ,
                'y': round((box[1] + box[3]) / 2, 4),
@@ -2338,13 +3633,32 @@ def run_compose(image, task, workspace, trace='more'):
             cmd['text'] = it.get('text') or ''
         if it.get('size'):
             cmd['size'] = float(it['size'])
+        if it.get('size_locked'):
+            cmd['size_locked'] = True
         cmds.append(cmd)
-    if not cmds:
+        auto_valid += 1
+    if not cmds and not pastes:
         print('[compose] 布局里没有可落笔项')
         return 1
+    if not cmds and pastes:
+        # 整页没有选择题：直接以扫描件为底，只贴手写块
+        base0 = ws / 'scan.png'
+        if not base0.exists():
+            base0 = Path(image)
+        out0 = ws / f'{Path(image).stem}_定稿.png'
+        out0.write_bytes(base0.read_bytes())
+        if _paste_blocks(out0, ws, pastes) < 0:
+            return 1
+        print(f'[compose] 完成：贴入 {len(pastes)} 个手写块')
+        return 0
     commands = {'style': layout.get('style', 'pen'), 'items': cmds}
     if layout.get('profile'):
         commands['profile'] = layout['profile']
+        prof = layout['profile']
+        commands['fix_rate'] = max(0.0, min(1.0, float(prof.get('correction') or 0) / 100.0))
+        commands['fix_style'] = prof.get('fix_styles') or prof.get('fix_style') or 'mix'
+        if prof.get('fix_count') is not None:
+            commands['fix_count'] = max(0, int(prof['fix_count']))
     if layout.get('traces'):
         tr = _trim_traces(layout['traces'], trace)
         if tr:
@@ -2358,11 +3672,18 @@ def run_compose(image, task, workspace, trace='more'):
     r, rep = _render(base, ws, commands, out_png, calib,
                      no_align=True, rectify_off=True)
     if rep is None:
-        print('[compose] 渲染失败：' + (r.stderr or r.stdout)[-400:])
+        tail = (r.stderr or r.stdout or '')[-400:]
+        print('[compose] 渲染失败：' + tail)
         return 1
-    bad = [x.get('q') for x in rep.get('items') or [] if not x.get('ok')]
-    print(f"[compose] 完成：{len(rep.get('items') or [])} 项"
-          + ('' if not bad else f'，未通过 {bad}'))
+    reports = rep.get('items') or []
+    bad = [x.get('q') for x in reports if not x.get('ok')]
+    if (r.returncode or bad or len(cmds) != auto_valid
+            or [x.get('q') for x in reports] != [x.get('q') for x in cmds]):
+        print(f'[compose] 定稿未通过：请复核题号、落笔位置和字号 {bad}')
+        return 1
+    if _paste_blocks(out_png, ws, pastes) < 0:
+        return 1
+    print(f'[compose] 完成：{len(reports)} 项 + {len(pastes)} 个手写块')
     return 0
 
 
@@ -2479,21 +3800,31 @@ def main():
                     help='scan=只扫描定位；render=按 plan.json 落笔；compose=按 layout.json 定稿')
     ap.add_argument('--trace', choices=('none', 'less', 'more'), default='more',
                     help='做题痕迹：none=无，less=少，more=多（默认）')
+    ap.add_argument('--ocr', choices=('auto', 'local', 'remote'), default='auto',
+                    help='识图引擎：auto=在线优先回退本地；local=强制本地 GLM-OCR；remote=仅在线')
+    ap.add_argument('--profile', default='',
+                    help='字迹/正确率/涂改率 JSON：{size_scale,accuracy,correction,...}')
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
     ws = Path(a.workspace).resolve()
+    prof = {}
+    if a.profile:
+        try:
+            prof = json.loads(a.profile)
+        except Exception:
+            prof = {}
     if a.dry_run:
         dry_run(a.image, ws)
         return 0
     if a.stage == 'scan':
-        return run_scan(a.image, a.task, ws)
+        return run_scan(a.image, a.task, ws, ocr=a.ocr, profile=prof)
     if a.stage == 'render':
-        return run_render(a.image, a.task, ws, trace=a.trace)
+        return run_render(a.image, a.task, ws, trace=a.trace, profile=prof)
     if a.stage == 'compose':
         return run_compose(a.image, a.task, ws, trace=a.trace)
     if a.mode == 'free':
         return run_agent(a.image, a.task, ws, a.max_steps)
-    return run_fast(a.image, a.task, ws, trace=a.trace)
+    return run_fast(a.image, a.task, ws, trace=a.trace, ocr=a.ocr, profile=prof)
 
 
 if __name__ == '__main__':
