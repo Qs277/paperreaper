@@ -60,6 +60,16 @@
 
 ## 截图
 
-- 主界面：`docs/ui-main-v3.jpg`
-- 左栏调节区：`docs/ui-rail-v3.jpg`
-- 原卷 / 作答对比：`docs/before-after-v3.jpg`
+![v3.0 大更新总览](https://raw.githubusercontent.com/Qs277/paperreaper/main/docs/v3-intro.jpg)
+
+主界面：左栏调节，中间看卷面。
+
+![主界面](https://raw.githubusercontent.com/Qs277/paperreaper/main/docs/ui-main-v3.jpg)
+
+左栏调节区：粗细 / 字号 / 正确率 / 四种涂改方式 / 涂改处数 / 做题痕迹。
+
+![左栏调节区](https://raw.githubusercontent.com/Qs277/paperreaper/main/docs/ui-rail-v3.jpg)
+
+原卷 / 作答对比：左边是原卷，右边是实际作答。
+
+![原卷与作答对比](https://raw.githubusercontent.com/Qs277/paperreaper/main/docs/before-after-v3.jpg)
