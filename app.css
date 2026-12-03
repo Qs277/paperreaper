@@ -188,7 +188,7 @@ main { flex: 1 1 auto; min-height: 0; position: relative; }
 /* ============ 三栏工作区 ============ */
 .workspace {
   display: grid;
-  grid-template-columns: 226px minmax(0, 1fr) 268px;
+  grid-template-columns: 283px minmax(0, 1fr) 268px;
   gap: 10px;
   min-height: 0;
 }
@@ -805,7 +805,7 @@ input[type="range"]::-moz-range-thumb {
 
 /* ============ 响应式 ============ */
 @media (max-width: 1180px) {
-  .workspace { grid-template-columns: 206px minmax(0, 1fr) 244px; }
+  .workspace { grid-template-columns: 258px minmax(0, 1fr) 244px; }
   .ctl { min-width: 140px; }
 }
 
